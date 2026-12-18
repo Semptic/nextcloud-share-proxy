@@ -1,5 +1,5 @@
 //! The only code that talks to Nextcloud. Every request is built here from validated parts: a fixed base URL,
-//! the share token, an encoded path. Only PROPFIND and GET are sent, and no client header is forwarded
+//! the share token, an encoded path. Only PROPFIND, GET and HEAD are sent, and no client header is forwarded
 //! except a validated Range and the client address (X-Forwarded-For).
 
 use crate::validate::{encode_path, percent_decode};
@@ -13,7 +13,12 @@ pub struct Upstream {
     agent: ureq::Agent,
     base: String,
     host: String,
+    /// path part of the base URL, so hrefs of a Nextcloud under a sub-path (`/nextcloud/public.php/...`) match
+    base_path: String,
 }
+
+/// Largest multistatus body read from Nextcloud; a bigger one is refused instead of being cut short.
+const MAX_PROPFIND_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DavError {
@@ -21,6 +26,10 @@ pub enum DavError {
     Unauthorized,
     Forbidden,
     NotFound,
+    /// 416, with the upstream Content-Range (`bytes */<size>`) if there was one
+    RangeNotSatisfiable(Option<String>),
+    /// the listing is larger than MAX_PROPFIND_BYTES
+    TooLarge,
     Other,
 }
 
@@ -30,6 +39,8 @@ pub struct Entry {
     pub is_dir: bool,
     pub size: u64,
     pub modified: String,
+    /// the share has "hide download" set (Nextcloud's `nc:hide-download`)
+    pub hide_download: bool,
 }
 
 pub struct Download {
@@ -47,11 +58,22 @@ impl Upstream {
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(30))
             .build();
+        let base = base.trim_end_matches('/').to_string();
+        let after_scheme = base.split_once("://").map_or(base.as_str(), |(_, r)| r);
+        let base_path = after_scheme
+            .find('/')
+            .map_or(String::new(), |i| after_scheme[i..].to_string());
         Upstream {
             agent,
-            base: base.trim_end_matches('/').to_string(),
+            base,
             host: host.to_string(),
+            base_path,
         }
+    }
+
+    /// The href prefix Nextcloud uses for this share: `<base path>/public.php/dav/files/<token>`.
+    fn marker(&self, token: &str) -> String {
+        format!("{}/public.php/dav/files/{token}", self.base_path)
     }
 
     fn url(&self, token: &str, segments: &[String]) -> String {
@@ -72,6 +94,9 @@ impl Upstream {
             ureq::Error::Status(401, _) => DavError::Unauthorized,
             ureq::Error::Status(403, _) => DavError::Forbidden,
             ureq::Error::Status(404, _) => DavError::NotFound,
+            ureq::Error::Status(416, r) => {
+                DavError::RangeNotSatisfiable(r.header("Content-Range").map(str::to_string))
+            }
             _ => DavError::Other,
         }
     }
@@ -85,7 +110,7 @@ impl Upstream {
         depth: u8,
         client_ip: &str,
     ) -> Result<Vec<Entry>, DavError> {
-        let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/></d:prop></d:propfind>"#;
+        let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:displayname/><nc:hide-download/></d:prop></d:propfind>"#;
         let resp = self
             .agent
             .request("PROPFIND", &self.url(token, segments))
@@ -96,14 +121,19 @@ impl Upstream {
             .set("X-Forwarded-For", client_ip)
             .send_string(body)
             .map_err(Self::map_err)?;
-        let mut xml = String::new();
+        let mut raw = Vec::new();
         resp.into_reader()
-            .take(4 * 1024 * 1024)
-            .read_to_string(&mut xml)
+            .take(MAX_PROPFIND_BYTES + 1)
+            .read_to_end(&mut raw)
             .map_err(|_| DavError::Other)?;
-        parse_multistatus(&xml, token).ok_or(DavError::Other)
+        if raw.len() as u64 > MAX_PROPFIND_BYTES {
+            return Err(DavError::TooLarge);
+        }
+        let xml = String::from_utf8(raw).map_err(|_| DavError::Other)?;
+        parse_multistatus(&xml, &self.marker(token)).ok_or(DavError::Other)
     }
 
+    /// GET the file, or HEAD it when `head` is set (then the reader yields nothing).
     pub fn get(
         &self,
         token: &str,
@@ -111,13 +141,17 @@ impl Upstream {
         segments: &[String],
         range: Option<&str>,
         client_ip: &str,
+        head: bool,
     ) -> Result<Download, DavError> {
-        let mut req = self
-            .agent
-            .get(&self.url(token, segments))
-            .set("Host", &self.host)
-            .set("Authorization", &Self::auth(token, password))
-            .set("X-Forwarded-For", client_ip);
+        let url = self.url(token, segments);
+        let mut req = if head {
+            self.agent.head(&url)
+        } else {
+            self.agent.get(&url)
+        }
+        .set("Host", &self.host)
+        .set("Authorization", &Self::auth(token, password))
+        .set("X-Forwarded-For", client_ip);
         if let Some(r) = range {
             req = req.set("Range", r);
         }
@@ -138,13 +172,15 @@ impl Upstream {
 }
 
 /// Parse a WebDAV multistatus. The first response is the requested item itself, the rest are its children.
-/// Returns entries with names relative to the share root, as the last path segment.
-pub fn parse_multistatus(xml: &str, token: &str) -> Option<Vec<Entry>> {
+/// Returns entries named by the last path segment of their href (or `displayname` for the share root of a file share).
+/// `marker` is the href prefix of the share, `<base path>/public.php/dav/files/<token>`.
+pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut entries = Vec::new();
     let (mut href, mut is_dir, mut size, mut modified) =
         (String::new(), false, 0u64, String::new());
+    let (mut display, mut hide) = (String::new(), false);
     let mut field = "";
     let mut in_response = false;
     loop {
@@ -158,10 +194,14 @@ pub fn parse_multistatus(xml: &str, token: &str) -> Option<Vec<Entry>> {
                         is_dir = false;
                         size = 0;
                         modified.clear();
+                        display.clear();
+                        hide = false;
                     }
                     b"href" if in_response => field = "href",
                     b"getcontentlength" if in_response => field = "size",
                     b"getlastmodified" if in_response => field = "modified",
+                    b"displayname" if in_response => field = "display",
+                    b"hide-download" if in_response => field = "hide",
                     b"collection" if in_response => is_dir = true,
                     _ => {}
                 }
@@ -177,6 +217,8 @@ pub fn parse_multistatus(xml: &str, token: &str) -> Option<Vec<Entry>> {
                     "href" => href = text,
                     "size" => size = text.parse().unwrap_or(0),
                     "modified" => modified = text,
+                    "display" => display = text,
+                    "hide" => hide = text == "true" || text == "1",
                     _ => {}
                 }
             }
@@ -184,7 +226,12 @@ pub fn parse_multistatus(xml: &str, token: &str) -> Option<Vec<Entry>> {
                 field = "";
                 if e.local_name().as_ref() == b"response" {
                     in_response = false;
-                    entries.push(entry_from(&href, token, is_dir, size, &modified)?);
+                    let mut e = entry_from(&href, marker, is_dir, size, &modified)?;
+                    if e.name.is_empty() {
+                        e.name = display.clone();
+                    }
+                    e.hide_download = hide;
+                    entries.push(e);
                 }
             }
             Ok(Event::Eof) => break,
@@ -199,8 +246,8 @@ pub fn parse_multistatus(xml: &str, token: &str) -> Option<Vec<Entry>> {
     }
 }
 
-fn entry_from(href: &str, token: &str, is_dir: bool, size: u64, modified: &str) -> Option<Entry> {
-    // href looks like /public.php/dav/files/<token>/a/b.txt (possibly with scheme and host); keep only the last segment
+fn entry_from(href: &str, marker: &str, is_dir: bool, size: u64, modified: &str) -> Option<Entry> {
+    // href looks like <marker>/a/b.txt (possibly with scheme and host); keep only the last segment
     let path = href
         .split("//")
         .last()
@@ -208,8 +255,10 @@ fn entry_from(href: &str, token: &str, is_dir: bool, size: u64, modified: &str) 
         .unwrap_or(href);
     let path = if href.starts_with('/') { href } else { path };
     let decoded = percent_decode(path, false)?;
-    let marker = format!("/public.php/dav/files/{token}");
-    let rest = decoded.strip_prefix(&marker)?;
+    let rest = decoded.strip_prefix(marker)?;
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return None;
+    }
     let name = rest
         .trim_end_matches('/')
         .rsplit('/')
@@ -221,6 +270,7 @@ fn entry_from(href: &str, token: &str, is_dir: bool, size: u64, modified: &str) 
         is_dir,
         size,
         modified: modified.to_string(),
+        hide_download: false,
     })
 }
 
@@ -267,7 +317,7 @@ mod tests {
         let xml = format!(
             r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/public.php/dav/files/{t}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response><d:response><d:href>/public.php/dav/files/{t}/My%20File.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>12</d:getcontentlength><d:getlastmodified>Mon, 01 Jan 2026 00:00:00 GMT</d:getlastmodified></d:prop></d:propstat></d:response><d:response><d:href>/public.php/dav/files/{t}/sub/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>"#
         );
-        let e = parse_multistatus(&xml, t).unwrap();
+        let e = parse_multistatus(&xml, &format!("/public.php/dav/files/{t}")).unwrap();
         assert_eq!(e.len(), 3);
         assert!(e[0].is_dir);
         assert_eq!(
@@ -276,7 +326,8 @@ mod tests {
                 name: "My File.txt".into(),
                 is_dir: false,
                 size: 12,
-                modified: "Mon, 01 Jan 2026 00:00:00 GMT".into()
+                modified: "Mon, 01 Jan 2026 00:00:00 GMT".into(),
+                hide_download: false,
             }
         );
         assert!(e[2].is_dir && e[2].name == "sub");
@@ -285,7 +336,31 @@ mod tests {
     #[test]
     fn rejects_foreign_hrefs_and_garbage() {
         let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/remote.php/dav/files/admin/x</d:href></d:response></d:multistatus>"#;
-        assert!(parse_multistatus(xml, "abcdefghijklmno").is_none());
-        assert!(parse_multistatus("not xml <", "abcdefghijklmno").is_none());
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        assert!(parse_multistatus(xml, m).is_none());
+        assert!(parse_multistatus("not xml <", m).is_none());
+        // a longer token that merely starts with this one is foreign too
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>/public.php/dav/files/abcdefghijklmnoX/x</d:href></d:response></d:multistatus>"#;
+        assert!(parse_multistatus(xml, m).is_none());
+    }
+
+    #[test]
+    fn file_share_root_uses_displayname_and_hide_download() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:response><d:href>/nextcloud/public.php/dav/files/abcdefghijklmno</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>3</d:getcontentlength><d:displayname>report.pdf</d:displayname><nc:hide-download>true</nc:hide-download></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let e = parse_multistatus(xml, "/nextcloud/public.php/dav/files/abcdefghijklmno").unwrap();
+        assert_eq!(e[0].name, "report.pdf");
+        assert!(e[0].hide_download && !e[0].is_dir);
+    }
+
+    #[test]
+    fn base_path_comes_from_the_base_url() {
+        assert_eq!(
+            Upstream::new("http://127.0.0.1/nextcloud/", "h").marker("t"),
+            "/nextcloud/public.php/dav/files/t"
+        );
+        assert_eq!(
+            Upstream::new("http://127.0.0.1:8080", "h").marker("t"),
+            "/public.php/dav/files/t"
+        );
     }
 }

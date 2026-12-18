@@ -10,6 +10,7 @@ publish = false
 tiny_http = "0.12"
 ureq = { version = "2", default-features = false }
 quick-xml = "0.37"
+socket2 = "0.5"
 
 [profile.release]
 opt-level = 3

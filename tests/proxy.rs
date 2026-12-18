@@ -7,6 +7,8 @@ const TOKEN: &str = "abcdefghijklmno";
 type Log = Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>;
 
 const PTOKEN: &str = "pppppppppppppppp";
+/// a share with "hide download" set
+const HTOKEN: &str = "hhhhhhhhhhhhhhh";
 
 struct Guard(Child);
 impl Drop for Guard {
@@ -49,9 +51,16 @@ fn fake_upstream(log: Log) -> u16 {
                 let _ = req.respond(tiny_http::Response::empty(401));
                 continue;
             }
+            let hidden = url.contains(HTOKEN);
             let base = format!(
                 "/public.php/dav/files/{}",
-                if protected { PTOKEN } else { TOKEN }
+                if protected {
+                    PTOKEN
+                } else if hidden {
+                    HTOKEN
+                } else {
+                    TOKEN
+                }
             );
             if !url.starts_with(&base) {
                 let _ = req.respond(tiny_http::Response::empty(404));
@@ -60,17 +69,17 @@ fn fake_upstream(log: Log) -> u16 {
             let rest = &url[base.len()..];
             if req.method().as_str() == "PROPFIND" {
                 let res = |href: &str, dir: bool, size: u64| {
-                    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{}</d:resourcetype><d:getcontentlength>{size}</d:getcontentlength></d:prop></d:propstat></d:response>", if dir { "<d:collection/>" } else { "" })
+                    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{}</d:resourcetype><d:getcontentlength>{size}</d:getcontentlength><nc:hide-download>{hidden}</nc:hide-download></d:prop></d:propstat></d:response>", if dir { "<d:collection/>" } else { "" })
                 };
                 let body = match rest {
                     "" | "/" => format!(
-                        "<d:multistatus xmlns:d=\"DAV:\">{}{}{}</d:multistatus>",
+                        "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}{}{}</d:multistatus>",
                         res(&format!("{base}/"), true, 0),
                         res(&format!("{base}/a%20%3Cb%3E.txt"), false, 5),
                         res(&format!("{base}/sub/"), true, 0)
                     ),
                     "/a%20%3Cb%3E.txt" => format!(
-                        "<d:multistatus xmlns:d=\"DAV:\">{}</d:multistatus>",
+                        "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}</d:multistatus>",
                         res(&format!("{base}/a%20%3Cb%3E.txt"), false, 5)
                     ),
                     _ => {
@@ -80,7 +89,17 @@ fn fake_upstream(log: Log) -> u16 {
                 };
                 let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(207));
             } else if rest == "/a%20%3Cb%3E.txt" {
-                let _ = req.respond(tiny_http::Response::from_string("hello"));
+                let range = req
+                    .headers()
+                    .iter()
+                    .find(|h| h.field.equiv("Range"))
+                    .map(|h| h.value.to_string());
+                if range.as_deref() == Some("bytes=100-") {
+                    let cr = tiny_http::Header::from_bytes("Content-Range", "bytes */5").unwrap();
+                    let _ = req.respond(tiny_http::Response::empty(416).with_header(cr));
+                } else {
+                    let _ = req.respond(tiny_http::Response::from_string("hello"));
+                }
             } else {
                 let _ = req.respond(tiny_http::Response::empty(404));
             }
@@ -175,7 +194,7 @@ fn everything_else_is_404_and_never_reaches_upstream() {
         "/index.php/login",
         "/ocs/v2.php/x",
         "/remote.php/dav",
-        "/s/short",
+        "/s/sh%2Ert",
         "/s/abc.efghijklmno",
         "/public.php/dav/files/abcdefghijklmno/",
         "/apps/files_sharing/x",
@@ -255,4 +274,87 @@ fn password_flow() {
         .call()
         .unwrap();
     assert_eq!(other.status(), 200);
+}
+
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (u16, Vec<(String, String)>) {
+    let mut req = agent().request(method, &format!("http://127.0.0.1:{port}{path}"));
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let r = match req.call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => panic!("{e}"),
+    };
+    let headers = r
+        .headers_names()
+        .iter()
+        .map(|n| (n.clone(), r.header(n).unwrap().to_string()))
+        .collect();
+    (r.status(), headers)
+}
+
+#[test]
+fn forwards_the_address_the_trusted_proxy_appended() {
+    let (_g, port, log) = start();
+    request(
+        port,
+        "GET",
+        &format!("/s/{TOKEN}"),
+        &[("X-Forwarded-For", "6.6.6.6, 1.2.3.4")],
+    );
+    let log = log.lock().unwrap();
+    let xff: Vec<&String> = log
+        .iter()
+        .flat_map(|(_, _, h)| h.iter())
+        .filter(|(k, _)| k.eq_ignore_ascii_case("x-forwarded-for"))
+        .map(|(_, v)| v)
+        .collect();
+    assert!(
+        !xff.is_empty() && xff.iter().all(|v| v.as_str() == "1.2.3.4"),
+        "{xff:?}"
+    );
+}
+
+#[test]
+fn head_and_unsatisfiable_ranges() {
+    let (_g, port, _) = start();
+    let file = format!("/s/{TOKEN}/d?path=%2Fa%20%3Cb%3E.txt");
+    let (status, headers) = request(port, "HEAD", &file, &[]);
+    assert_eq!(status, 200);
+    assert!(headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-disposition")
+            && v.contains("filename=\"a _b_.txt\"")));
+    let (status, headers) = request(port, "GET", &file, &[("Range", "bytes=100-")]);
+    assert_eq!(status, 416);
+    assert!(headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("content-range") && v == "bytes */5"));
+}
+
+#[test]
+fn hidden_downloads_are_refused() {
+    let (_g, port, _) = start();
+    let (status, _, body) = get(port, &format!("/s/{HTOKEN}"));
+    assert_eq!(status, 200);
+    assert!(!body.contains("/d?path="), "{body}");
+    let (status, _, _) = get(port, &format!("/s/{HTOKEN}/d?path=%2Fa%20%3Cb%3E.txt"));
+    assert_eq!(status, 403);
+}
+
+#[test]
+fn unlocking_a_share_without_password_creates_no_session() {
+    let (_g, port, _) = start();
+    let r = agent()
+        .post(&format!("http://127.0.0.1:{port}/s/{TOKEN}/unlock"))
+        .send_string("password=anything")
+        .unwrap();
+    assert_eq!(r.status(), 303);
+    assert!(r.header("Set-Cookie").is_none());
 }

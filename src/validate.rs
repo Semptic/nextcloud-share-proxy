@@ -1,8 +1,12 @@
 //! Input validation. Everything that reaches the upstream URL passes through here first.
 
-/// Nextcloud share tokens are 15 characters by default; accept a little more, never less strict than alphanumeric.
+/// Generated Nextcloud share tokens are 15 alphanumeric characters; custom link tokens can be shorter and may use `-` and
+/// `_`. At most 32 (Nextcloud's column size). Never `/`, `.`, `%` or anything else that could change the upstream URL.
 pub fn valid_token(token: &str) -> bool {
-    (15..=32).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric())
+    (1..=32).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// A path inside a share, as a list of decoded segments. Rejects anything that could leave the share.
@@ -127,7 +131,9 @@ mod tests {
     #[test]
     fn tokens() {
         assert!(valid_token("abcdefghijklmno"));
-        assert!(!valid_token("short"));
+        assert!(valid_token("family-photos_2"));
+        assert!(!valid_token(""));
+        assert!(!valid_token("a%2Fb"));
         assert!(!valid_token("abcdefghijklmn/"));
         assert!(!valid_token("abcdefghijklmn."));
         assert!(!valid_token(&"a".repeat(33)));

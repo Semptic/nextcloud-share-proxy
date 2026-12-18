@@ -4,15 +4,15 @@ A read-only front for Nextcloud public shares. The internet talks to this progra
 receives requests that this program builds itself, from a validated share token and path. It is the Nextcloud counterpart of
 [Immich Public Proxy](https://github.com/alangrainger/immich-public-proxy), and it keeps existing share links (`/s/<token>`) working.
 
-Single static binary, no runtime, three small dependencies
-(`tiny_http`, `ureq` without TLS, `quick-xml`).
+Single static binary, no runtime, four small dependencies
+(`tiny_http`, `ureq` without TLS, `quick-xml`, `socket2`).
 
 ## What it serves
 
 | Route | Does |
 | --- | --- |
-| `GET /s/<token>[?path=/dir]` | folder listing, or the file page of a single-file share |
-| `GET /s/<token>/d?path=/dir/file` | the file, streamed, `Range` supported |
+| `GET`/`HEAD /s/<token>[?path=/dir]` | folder listing, or the file page of a single-file share |
+| `GET`/`HEAD /s/<token>/d?path=/dir/file` | the file, streamed, `Range` supported (`416` passed through) |
 | `POST /s/<token>/unlock` | password form target; sets a host-only session cookie |
 | anything else | `404` |
 
@@ -20,31 +20,36 @@ Not served on purpose: upload and file drop, previews, zip downloads, editing, t
 
 ## Security spec
 
-- **Token** must match `^[A-Za-z0-9]{15,32}$` before anything else happens.
+- **Token** must match `^[A-Za-z0-9_-]{1,32}$` before anything else happens (generated tokens and custom link tokens).
 - **Path** segments are decoded once, rejected if they are `.`/`..`, contain `\`, NUL or control characters, are longer than 255
   bytes, or the path is deeper than 32. They are re-encoded per segment into a fixed upstream URL
   `<base>/public.php/dav/files/<token>/<path>`.
-- **Upstream requests** use only `PROPFIND` and `GET`, with a fixed `Host`. No client header is forwarded except a validated
-  single `Range` and the client address as `X-Forwarded-For` (taken from the trusted proxy's header only). `Cookie`,
+- **Upstream requests** use only `PROPFIND`, `GET` and `HEAD`, with a fixed `Host`. No client header is forwarded except a
+  validated single `Range` and the client address as `X-Forwarded-For` (the last entry of the trusted proxy's header, the
+  one it appended; earlier entries come from the client and are ignored). `Cookie`,
   `Authorization` and all other headers are never forwarded. Redirects are not followed.
 - **Passwords** are checked against Nextcloud, then kept in server memory under a random 256-bit session id (TTL, capped
-  count). The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token.
+  count, at most 20 per client address). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token.
 - **Same-origin safety** (when the proxy and the full app share a hostname, e.g. through split DNS): files are always served as
   `application/octet-stream`, `Content-Disposition: attachment`, `nosniff` and `CSP: sandbox`. All HTML is generated here and
   escaped; there is no JavaScript.
-- **Resources:** bodies are streamed, upstream timeouts are set, at most 64 requests run at once (`503` beyond that).
+- **Hidden downloads:** before a download the proxy asks Nextcloud for `nc:hide-download` and refuses with `403` when it
+  is set; the pages then show no download links.
+- **Resources:** bodies are streamed, upstream timeouts are set, PROPFIND answers over 32 MiB are refused, at most 64
+  requests run at once and 8 per client address (`503` beyond that). Client sockets get 30 s read/write timeouts on Linux.
 
-Put it behind a reverse proxy that rate-limits `POST /s/*/unlock` and the rest, and runs an IP blocker.
+Put it behind a reverse proxy that rate-limits `POST /s/*/unlock` and the rest, runs an IP blocker, and limits connections
+and enforces client timeouts: tiny_http starts one thread per open connection and has no timeouts of its own.
 
 ## Configuration (environment)
 
 | Variable | Default | |
 | --- | --- | --- |
 | `NCSP_LISTEN` | `127.0.0.1:8081` | address to listen on |
-| `NCSP_UPSTREAM` | `http://127.0.0.1` | Nextcloud base URL, plain HTTP on the same host is intended |
+| `NCSP_UPSTREAM` | `http://127.0.0.1` | Nextcloud base URL, plain HTTP on the same host is intended; a sub-path such as `/nextcloud` works |
 | `NCSP_UPSTREAM_HOST` | `localhost` | `Host` header sent to Nextcloud (must be a trusted domain) |
 | `NCSP_TRUSTED_PROXY` | unset | peer IP whose `X-Forwarded-For` is believed |
-| `NCSP_SESSION_SECONDS` | `3600` | unlock session lifetime |
+| `NCSP_SESSION_SECONDS` | `3600` | unlock session lifetime, 1 to 2592000 (30 days); anything else stops startup |
 
 Nextcloud throttles failed share passwords per client IP. Set `trusted_proxies` to the proxy's address in Nextcloud's
 `config.php`, or every visitor looks like `127.0.0.1` and one client can throttle all.
