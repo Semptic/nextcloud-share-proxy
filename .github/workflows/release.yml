@@ -1,0 +1,22 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo test --locked
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - run: |
+          cp target/x86_64-unknown-linux-musl/release/nextcloud-share-proxy nextcloud-share-proxy-linux-amd64
+          sha256sum nextcloud-share-proxy-linux-amd64 > nextcloud-share-proxy-linux-amd64.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            nextcloud-share-proxy-linux-amd64
+            nextcloud-share-proxy-linux-amd64.sha256

@@ -1,0 +1,22 @@
+[package]
+name = "nextcloud-share-proxy"
+version = "0.1.0"
+edition = "2021"
+description = "Read-only public share front for Nextcloud: the internet never talks to Nextcloud's PHP, only to this proxy"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[dependencies]
+tiny_http = "0.12"
+ureq = { version = "2", default-features = false }
+quick-xml = "0.37"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[dev-dependencies]
+ureq = { version = "2", default-features = false }
