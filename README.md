@@ -24,12 +24,12 @@ Not served on purpose: upload and file drop, previews, zip downloads, editing, t
 - **Path** segments are decoded once, rejected if they are `.`/`..`, contain `\`, NUL or control characters, are longer than 255
   bytes, or the path is deeper than 32. They are re-encoded per segment into a fixed upstream URL
   `<base>/public.php/dav/files/<token>/<path>`.
-- **Upstream requests** use only `PROPFIND`, `GET` and `HEAD`, with a fixed `Host`. No client header is forwarded except a
+- **Upstream requests** use only `PROPFIND`, `GET` and `HEAD`, with a fixed `Host` and `X-Requested-With: XMLHttpRequest` (so Nextcloud allows public DAV calls even when federated sharing is disabled), and send `Authorization` only when a share password is present. No client header is forwarded except a
   validated single `Range` (inverted ranges are rejected) and the full client IP as `X-Forwarded-For` (the last entry of the trusted proxy's header, the
   one it appended; earlier entries come from the client and are ignored). `Cookie`,
   `Authorization` and all other headers are never forwarded. Redirects are not followed.
 - **Passwords** are checked against Nextcloud, then kept in server memory under a random 256-bit session id (TTL, capped
-  count, at most 20 per client key with oldest evicted on overflow). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token. `POST /s/<token>/unlock` rejects `Sec-Fetch-Site: cross-site`.
+  at 2000 total and 20 per client key, with oldest evicted on overflow). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token. `POST /s/<token>/unlock` rejects `Sec-Fetch-Site: cross-site` and bodies over 4 KiB.
 - **Same-origin safety** (when the proxy and the full app share a hostname, e.g. through split DNS): files are always served as
   `application/octet-stream`, `Content-Disposition: attachment`, `nosniff` and `CSP: sandbox`. All HTML is generated here and
   escaped; there is no JavaScript.
@@ -38,16 +38,22 @@ Not served on purpose: upload and file drop, previews, zip downloads, editing, t
 - **Resources:** bodies are streamed (preserving `Content-Length`), upstream timeouts are set, PROPFIND answers over 32 MiB are refused, a fixed worker pool runs at most 64
   requests at once and 8 per client key (`503` beyond that). For both concurrency and session limits, IPv6 addresses are grouped by `/64` (the full client IP is still forwarded in `X-Forwarded-For`). Client sockets get 30 s write timeouts on Linux; enforce client read timeouts in the front reverse proxy.
 
-Put it behind a reverse proxy that rate-limits `POST /s/*/unlock` and the rest, runs an IP blocker, and limits connections
-and enforces client read timeouts: tiny_http starts one thread per open connection and does not expose per-client read timeouts.
+Put it behind a reverse proxy that rate-limits `POST /s/*/unlock` and the rest, runs an IP blocker, limits connections,
+and enforces client read timeouts (`tiny_http` starts one thread per open connection and does not expose per-client read
+timeouts). The reverse proxy must also:
+
+- cap request body sizes to a few KiB (e.g. `client_max_body_size 4k` in nginx / `request_body { max_size 4KB }` in Caddy),
+  because `tiny_http` allocates and drains unread `Content-Length` bodies on drop;
+- speak HTTP/1.1 upstream (`proxy_http_version 1.1` in nginx) and strip `TE`, so unknown-length bodies are never forced into
+  HTTP/1.0 identity framing.
 
 ## Configuration (environment)
 
 | Variable | Default | |
 | --- | --- | --- |
 | `NCSP_LISTEN` | `127.0.0.1:8081` | address to listen on |
-| `NCSP_UPSTREAM` | `http://127.0.0.1` | Nextcloud base URL, plain HTTP on the same host is intended; a sub-path such as `/nextcloud` works |
-| `NCSP_UPSTREAM_HOST` | `localhost` | `Host` header sent to Nextcloud (must be a trusted domain) |
+| `NCSP_UPSTREAM` | `http://127.0.0.1` | Nextcloud base URL, plain `http://` only (TLS is not supported; invalid value stops startup); a sub-path such as `/nextcloud` works |
+| `NCSP_UPSTREAM_HOST` | `localhost` | `Host` header sent to Nextcloud (must be a trusted domain; invalid value stops startup) |
 | `NCSP_TRUSTED_PROXY` | unset | peer IP whose `X-Forwarded-For` is believed (invalid value stops startup) |
 | `NCSP_SESSION_SECONDS` | `3600` | unlock session lifetime, 1 to 2592000 (30 days); anything else stops startup |
 

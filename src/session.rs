@@ -1,8 +1,9 @@
 //! Server-side unlock sessions: the visitor's cookie holds a random id, never the password.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::Read;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_SESSIONS: usize = 2000;
@@ -42,7 +43,8 @@ impl Sessions {
     }
 
     /// A new session for `ip`. When `ip` already holds `MAX_PER_IP` sessions, its oldest one is evicted so NAT/repeat
-    /// unlocks keep working while memory per address stays bounded. Returns `None` only when `MAX_SESSIONS` is full.
+    /// unlocks keep working while memory per address stays bounded. When `MAX_SESSIONS` is full, the globally oldest
+    /// session is evicted so new unlocks are not blocked across all shares.
     pub fn create(&self, token: &str, password: &str, ip: &str) -> Option<String> {
         let id = random_id()?;
         let mut store = self.store.lock().ok()?;
@@ -57,8 +59,13 @@ impl Sessions {
                 .map(|(k, _)| k.clone())?;
             store.map.remove(&oldest);
         }
-        if store.map.len() >= MAX_SESSIONS {
-            return None;
+        while store.map.len() >= MAX_SESSIONS {
+            let oldest = store
+                .map
+                .iter()
+                .min_by_key(|(_, s)| (s.expires, s.seq))
+                .map(|(k, _)| k.clone())?;
+            store.map.remove(&oldest);
         }
         let seq = store.next_seq;
         store.next_seq = store.next_seq.wrapping_add(1);
@@ -88,11 +95,16 @@ impl Sessions {
 }
 
 fn random_id() -> Option<String> {
+    static URANDOM: OnceLock<File> = OnceLock::new();
+    let mut file = match URANDOM.get() {
+        Some(f) => f,
+        None => {
+            let f = File::open("/dev/urandom").ok()?;
+            URANDOM.get_or_init(|| f)
+        }
+    };
     let mut buf = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .ok()?
-        .read_exact(&mut buf)
-        .ok()?;
+    file.read_exact(&mut buf).ok()?;
     Some(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -136,5 +148,23 @@ mod tests {
         let s = Sessions::new(Duration::from_secs(u64::MAX));
         assert_eq!(s.ttl_secs(), MAX_TTL.as_secs());
         assert!(s.create("tokenA", "pw", "ip").is_some());
+    }
+
+    #[test]
+    fn full_store_evicts_globally_oldest_session() {
+        let s = Sessions::new(Duration::from_secs(60));
+        let extra = 5;
+        let mut ids = Vec::with_capacity(MAX_SESSIONS + extra);
+        for i in 0..MAX_SESSIONS + extra {
+            let bucket = format!("client-{i}");
+            ids.push(s.create("tokenA", "pw", &bucket).unwrap());
+        }
+        for id in &ids[..extra] {
+            assert!(s.password(id, "tokenA").is_none());
+        }
+        for id in &ids[extra..] {
+            assert_eq!(s.password(id, "tokenA").as_deref(), Some("pw"));
+        }
+        assert_eq!(s.store.lock().unwrap().map.len(), MAX_SESSIONS);
     }
 }

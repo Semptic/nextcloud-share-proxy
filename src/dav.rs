@@ -10,7 +10,7 @@ use quick_xml::reader::NsReader;
 use std::io::Read;
 use std::time::Duration;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Upstream {
     agent: ureq::Agent,
     base: String,
@@ -32,6 +32,8 @@ pub enum DavError {
     NotFound,
     /// 416, with the upstream Content-Range (`bytes */<size>`) if there was one
     RangeNotSatisfiable(Option<String>),
+    /// 429: rate-limited by upstream
+    TooManyRequests,
     /// the listing is larger than MAX_PROPFIND_BYTES
     TooLarge,
     Other,
@@ -54,24 +56,56 @@ pub struct Download {
 }
 
 impl Upstream {
-    pub fn new(base: &str, host: &str) -> Self {
+    pub fn try_new(base: &str, host: &str) -> Result<Self, String> {
+        let base_raw = base;
+        let base_trimmed = base_raw.trim_end_matches('/');
+        if base_trimmed.starts_with("https://") {
+            return Err(format!(
+                "NCSP_UPSTREAM must use plain http:// to a local or internal upstream (TLS is not supported), got {base_raw:?}"
+            ));
+        }
+        let Some(after_scheme) = base_trimmed.strip_prefix("http://") else {
+            return Err(format!(
+                "NCSP_UPSTREAM must start with http://, got {base_raw:?}"
+            ));
+        };
+        if base_raw
+            .chars()
+            .any(|c| c == '?' || c == '#' || c.is_whitespace() || c.is_ascii_control())
+        {
+            return Err(format!(
+                "NCSP_UPSTREAM must not contain '?', '#', whitespace, or control characters, got {base_raw:?}"
+            ));
+        }
+        let (authority, raw_path) = match after_scheme.find('/') {
+            Some(i) => (&after_scheme[..i], &after_scheme[i..]),
+            None => (after_scheme, ""),
+        };
+        if authority.is_empty() {
+            return Err(format!(
+                "NCSP_UPSTREAM must have a non-empty host after http://, got {base_raw:?}"
+            ));
+        }
+        let base_path = percent_decode(raw_path, false).ok_or_else(|| {
+            format!("NCSP_UPSTREAM path must be valid percent-encoded UTF-8, got {base_raw:?}")
+        })?;
+        if host.is_empty() || host.bytes().any(|b| b == b'/' || b <= 0x20 || b == 0x7f) {
+            return Err(format!(
+                "NCSP_UPSTREAM_HOST must be non-empty and must not contain '/', whitespace, or control characters, got {host:?}"
+            ));
+        }
         let agent = ureq::AgentBuilder::new()
             .redirects(0)
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(30))
             .timeout_write(Duration::from_secs(30))
             .build();
-        let base = base.trim_end_matches('/').to_string();
-        let after_scheme = base.split_once("://").map_or(base.as_str(), |(_, r)| r);
-        let base_path = after_scheme
-            .find('/')
-            .map_or(String::new(), |i| after_scheme[i..].to_string());
-        Upstream {
+        Ok(Upstream {
             agent,
-            base,
+            base: base_trimmed.to_string(),
             host: host.to_string(),
             base_path,
-        }
+        })
     }
 
     /// The href prefix Nextcloud uses for this share: `<base path>/public.php/dav/files/<token>`.
@@ -95,11 +129,12 @@ impl Upstream {
     fn map_err(e: ureq::Error) -> DavError {
         match e {
             ureq::Error::Status(401, _) => DavError::Unauthorized,
-            ureq::Error::Status(403, _) => DavError::Forbidden,
+            ureq::Error::Status(403 | 405, _) => DavError::Forbidden,
             ureq::Error::Status(404, _) => DavError::NotFound,
             ureq::Error::Status(416, r) => {
                 DavError::RangeNotSatisfiable(r.header("Content-Range").map(str::to_string))
             }
+            ureq::Error::Status(429, _) => DavError::TooManyRequests,
             _ => DavError::Other,
         }
     }
@@ -114,16 +149,18 @@ impl Upstream {
         client_ip: &str,
     ) -> Result<Vec<Entry>, DavError> {
         let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getcontentlength/><d:displayname/><nc:hide-download/></d:prop></d:propfind>"#;
-        let resp = self
+        let mut req = self
             .agent
             .request("PROPFIND", &self.url(token, segments))
             .set("Host", &self.host)
-            .set("Authorization", &Self::auth(token, password))
+            .set("X-Requested-With", "XMLHttpRequest")
             .set("Depth", if depth == 0 { "0" } else { "1" })
             .set("Content-Type", "application/xml")
-            .set("X-Forwarded-For", client_ip)
-            .send_string(body)
-            .map_err(Self::map_err)?;
+            .set("X-Forwarded-For", client_ip);
+        if !password.is_empty() {
+            req = req.set("Authorization", &Self::auth(token, password));
+        }
+        let resp = req.send_string(body).map_err(Self::map_err)?;
         if resp.status() != 207 {
             return Err(DavError::Other);
         }
@@ -156,8 +193,11 @@ impl Upstream {
             self.agent.get(&url)
         }
         .set("Host", &self.host)
-        .set("Authorization", &Self::auth(token, password))
+        .set("X-Requested-With", "XMLHttpRequest")
         .set("X-Forwarded-For", client_ip);
+        if !password.is_empty() {
+            req = req.set("Authorization", &Self::auth(token, password));
+        }
         if let Some(r) = range {
             req = req.set("Range", r);
         }
@@ -258,8 +298,9 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                         display.clear();
                         hide = false;
                     }
-                    (Some(DAV_NS), "href") if response_depth == Some(parent_depth) => {
-                        href.clear();
+                    (Some(DAV_NS), "href")
+                        if response_depth == Some(parent_depth) && href.is_empty() =>
+                    {
                         field = Field::Href;
                         field_depth = depth;
                     }
@@ -379,9 +420,8 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                         if let Ok(n) = ps_size.trim().parse::<u64>() {
                             size = n;
                         }
-                        let ps_display_trimmed = ps_display.trim();
-                        if !ps_display_trimmed.is_empty() {
-                            display = ps_display_trimmed.to_string();
+                        if !ps_display.is_empty() {
+                            display = ps_display.clone();
                         }
                         if matches!(ps_hide.trim(), "true" | "1") {
                             hide = true;
@@ -530,13 +570,63 @@ mod tests {
     #[test]
     fn base_path_comes_from_the_base_url() {
         assert_eq!(
-            Upstream::new("http://127.0.0.1/nextcloud/", "h").marker("t"),
+            Upstream::try_new("http://127.0.0.1/nextcloud/", "h")
+                .unwrap()
+                .marker("t"),
             "/nextcloud/public.php/dav/files/t"
         );
         assert_eq!(
-            Upstream::new("http://127.0.0.1:8080", "h").marker("t"),
+            Upstream::try_new("http://127.0.0.1:8080", "h")
+                .unwrap()
+                .marker("t"),
             "/public.php/dav/files/t"
         );
+        assert_eq!(
+            Upstream::try_new("http://127.0.0.1/next%20cloud/", "h")
+                .unwrap()
+                .marker("t"),
+            "/next cloud/public.php/dav/files/t"
+        );
+    }
+
+    #[test]
+    fn upstream_try_new_validates_base_and_host() {
+        assert!(Upstream::try_new("http://127.0.0.1:8080/nextcloud", "my.example").is_ok());
+        assert!(Upstream::try_new("http://[::1]:8080", "localhost").is_ok());
+        let tls_err = Upstream::try_new("https://cloud.example", "cloud.example").unwrap_err();
+        assert!(tls_err.contains("TLS"), "{tls_err}");
+        for bad_base in [
+            "",
+            "127.0.0.1:8080",
+            "ftp://127.0.0.1",
+            "http://",
+            "http:///nextcloud",
+            "http://127.0.0.1?x=1",
+            "http://127.0.0.1#frag",
+            "http://127.0.0.1/bad path",
+            "http://127.0.0.1/%zz",
+        ] {
+            assert!(
+                Upstream::try_new(bad_base, "localhost").is_err(),
+                "accepted bad base {bad_base:?}"
+            );
+        }
+        for bad_host in ["", "a/b", "a b", "a\r\nb", "a\0b"] {
+            assert!(
+                Upstream::try_new("http://127.0.0.1", bad_host).is_err(),
+                "accepted bad host {bad_host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_spaces_in_displayname() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:displayname>  report 1.pdf </d:displayname></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        let e = parse_multistatus(&xml, m).unwrap();
+        assert_eq!(e[0].name, "  report 1.pdf ");
     }
 
     #[test]

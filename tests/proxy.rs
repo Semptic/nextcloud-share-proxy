@@ -10,6 +10,10 @@ const PTOKEN: &str = "pppppppppppppppp";
 const PTOKEN2: &str = "qqqqqqqqqqqqqqqq";
 /// a share with "hide download" set
 const HTOKEN: &str = "hhhhhhhhhhhhhhh";
+/// an upload-only File Drop share (returns 405 on PROPFIND)
+const DTOKEN: &str = "ddddddddddddddd";
+/// a throttled share (returns 429)
+const RTOKEN: &str = "rrrrrrrrrrrrrrr";
 /// larger than tiny_http's 32 KiB default chunked_threshold
 const BIG_LEN: usize = 40 * 1024;
 
@@ -31,8 +35,8 @@ fn free_port() -> u16 {
 
 /// A fake Nextcloud: records (method, url, headers) of every request it gets.
 fn fake_upstream(log: Log) -> u16 {
-    let port = free_port();
-    let server = tiny_http::Server::http(format!("127.0.0.1:{port}")).unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
     std::thread::spawn(move || {
         for req in server.incoming_requests() {
             let hdrs: Vec<(String, String)> = req
@@ -43,16 +47,43 @@ fn fake_upstream(log: Log) -> u16 {
             let auth = hdrs
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
-                .map(|(_, v)| v.clone())
-                .unwrap_or_default();
+                .map(|(_, v)| v.clone());
+            let xrw = hdrs
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-requested-with"))
+                .map(|(_, v)| v.as_str());
             let url = req.url().to_string();
+            let method = req.method().to_string();
             log.lock()
                 .unwrap()
-                .push((req.method().to_string(), url.clone(), hdrs));
+                .push((method.clone(), url.clone(), hdrs.clone()));
+            if method != "GET" && xrw != Some("XMLHttpRequest") {
+                let _ = req.respond(tiny_http::Response::empty(401));
+                continue;
+            }
+            let matches_token = |t: &str| {
+                let p = format!("/public.php/dav/files/{t}");
+                url == p || url.starts_with(&format!("{p}/"))
+            };
             // "pppp...:secret" -> cHBwcHBwcHBwcHBwcHBwcDpzZWNyZXQ=
-            let protected = url.contains(PTOKEN);
-            let protected2 = url.contains(PTOKEN2);
-            if protected && auth != "Basic cHBwcHBwcHBwcHBwcHBwcDpzZWNyZXQ=" {
+            if matches_token(DTOKEN) {
+                let _ = req.respond(tiny_http::Response::empty(405));
+                continue;
+            }
+            if matches_token(RTOKEN) {
+                let _ = req.respond(tiny_http::Response::empty(429));
+                continue;
+            }
+            let protected = matches_token(PTOKEN);
+            let protected2 = matches_token(PTOKEN2);
+            let hidden = matches_token(HTOKEN);
+            let open = matches_token(TOKEN);
+            if !protected && !protected2 && !hidden && !open {
+                let status = if auth.is_some() { 401 } else { 404 };
+                let _ = req.respond(tiny_http::Response::empty(status));
+                continue;
+            }
+            if protected && auth.as_deref() != Some("Basic cHBwcHBwcHBwcHBwcHBwcDpzZWNyZXQ=") {
                 let _ = req.respond(tiny_http::Response::empty(401));
                 continue;
             }
@@ -60,7 +91,6 @@ fn fake_upstream(log: Log) -> u16 {
                 let _ = req.respond(tiny_http::Response::empty(401));
                 continue;
             }
-            let hidden = url.contains(HTOKEN);
             let base = format!(
                 "/public.php/dav/files/{}",
                 if protected {
@@ -95,6 +125,10 @@ fn fake_upstream(log: Log) -> u16 {
                         "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}</d:multistatus>",
                         res(&format!("{base}/big.bin"), false, BIG_LEN as u64)
                     ),
+                    "/chunked.bin" => format!(
+                        "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}</d:multistatus>",
+                        res(&format!("{base}/chunked.bin"), false, 7)
+                    ),
                     _ => {
                         let _ = req.respond(tiny_http::Response::empty(404));
                         continue;
@@ -122,6 +156,15 @@ fn fake_upstream(log: Log) -> u16 {
                     None,
                 )
                 .with_chunked_threshold(usize::MAX);
+                let _ = req.respond(resp);
+            } else if rest == "/chunked.bin" {
+                let resp = tiny_http::Response::new(
+                    tiny_http::StatusCode(200),
+                    vec![],
+                    std::io::Cursor::new(b"chunked".to_vec()),
+                    None,
+                    None,
+                );
                 let _ = req.respond(resp);
             } else {
                 let _ = req.respond(tiny_http::Response::empty(404));
@@ -255,10 +298,44 @@ fn upstream_gets_no_client_cookie_and_only_dav_requests() {
             !hdrs.iter().any(|(k, _)| k.eq_ignore_ascii_case("cookie")),
             "cookie forwarded"
         );
+        assert!(
+            !hdrs
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "authorization sent on unauthenticated request: {hdrs:?}"
+        );
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("x-requested-with") && v == "XMLHttpRequest"),
+            "missing X-Requested-With: XMLHttpRequest: {hdrs:?}"
+        );
         assert!(hdrs
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("host") && v == "my.example"));
     }
+}
+
+#[test]
+fn nonexistent_share_returns_404_not_401() {
+    let (_g, port, log) = start();
+    let (status, _, _) = get(port, "/s/nonexistenttoken");
+    assert_eq!(status, 404);
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 1);
+    let (method, url, hdrs) = &log[0];
+    assert_eq!(method, "PROPFIND");
+    assert_eq!(url, "/public.php/dav/files/nonexistenttoken");
+    assert!(
+        !hdrs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+        "unexpected Authorization header: {hdrs:?}"
+    );
+    assert!(
+        hdrs.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-requested-with") && v == "XMLHttpRequest"),
+        "missing X-Requested-With: {hdrs:?}"
+    );
 }
 
 #[test]
@@ -448,4 +525,74 @@ fn unlock_rejects_cross_site_fetch_metadata() {
         .unwrap();
     assert_eq!(same.status(), 303);
     assert!(same.header("Set-Cookie").is_some());
+}
+
+#[test]
+fn oversized_unlock_body_does_not_contact_upstream() {
+    let (_g, port, log) = start();
+    let payload = format!("padding={}&password=secret", "a".repeat(4096));
+    assert!(payload.len() > 4096);
+    let resp = agent()
+        .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
+        .send_string(&payload);
+    assert!(matches!(resp, Err(ureq::Error::Status(401, _))));
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "upstream was contacted: {:?}",
+        log.lock().unwrap()
+    );
+}
+
+#[test]
+fn invalid_upstream_and_host_stop_startup() {
+    for bad_upstream in ["https://example.com", "not-a-url"] {
+        let port = free_port();
+        let status = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
+            .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NCSP_UPSTREAM", bad_upstream)
+            .status()
+            .unwrap();
+        assert!(!status.success(), "expected failure for {bad_upstream:?}");
+    }
+    for bad_host in ["", "bad/host", "bad host"] {
+        let port = free_port();
+        let status = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
+            .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NCSP_UPSTREAM_HOST", bad_host)
+            .status()
+            .unwrap();
+        assert!(!status.success(), "expected failure for host {bad_host:?}");
+    }
+}
+
+#[test]
+fn file_drop_405_and_throttled_429_are_mapped() {
+    let (_g, port, _) = start();
+    assert_eq!(get(port, &format!("/s/{DTOKEN}")).0, 403);
+    assert_eq!(get(port, &format!("/s/{RTOKEN}")).0, 429);
+}
+
+#[test]
+fn unknown_length_download_refuses_identity_buffering() {
+    let (_g, port, _) = start();
+    let path = format!("/s/{TOKEN}/d?path=%2Fchunked.bin");
+    // HTTP/1.1 without TE: identity streams chunked
+    let (status, _, body) = get(port, &path);
+    assert_eq!(status, 200);
+    assert_eq!(body, "chunked");
+
+    // TE: identity with unknown upstream Content-Length is refused instead of buffering in RAM
+    let (status, _) = request(port, "GET", &path, &[("TE", "identity")]);
+    assert_eq!(status, 502);
+
+    // HTTP/1.0 with unknown upstream Content-Length is also refused instead of buffering in RAM
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let raw_req = format!("GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.0 502"),
+        "expected HTTP/1.0 502, got: {raw_resp}"
+    );
 }

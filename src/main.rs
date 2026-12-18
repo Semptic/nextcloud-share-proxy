@@ -175,8 +175,12 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let up = Upstream::try_new(&upstream, &host).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
     let app = Arc::new(App {
-        up: Upstream::new(&upstream, &host),
+        up,
         sessions: Sessions::new(Duration::from_secs(ttl)),
         trusted_proxy,
         per_client: Mutex::new(HashMap::new()),
@@ -200,7 +204,14 @@ fn main() {
 }
 
 fn worker(server: &Server, app: &App, active: &AtomicUsize) {
-    for request in server.incoming_requests() {
+    loop {
+        let request = match server.recv() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("accept failed, exiting: {e}");
+                std::process::exit(1);
+            }
+        };
         let Some(_slot) = ActiveSlot::take(active) else {
             let _ = request.respond(plain(503, "Busy"));
             continue;
@@ -227,6 +238,11 @@ fn listen_with_write_timeout(addr: &str) -> Result<TcpListener, String> {
 }
 
 fn header(name: &str, value: &str) -> Option<Header> {
+    if name.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
+        return None;
+    }
     Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()
 }
 
@@ -282,13 +298,15 @@ fn html(status: u16, title: &str, body: &str, extra: Vec<Header>) -> Resp {
     h.extend(extra);
     let bytes = page.into_bytes();
     let len = bytes.len();
+    let reader: Box<dyn Read + Send> = Box::new(Cursor::new(bytes));
     Response::new(
         StatusCode(status),
         with_security(h, CSP_PAGE),
-        Box::new(Cursor::new(bytes)),
+        reader,
         Some(len),
         None,
     )
+    .with_chunked_threshold(usize::MAX)
 }
 
 fn not_found() -> Resp {
@@ -368,6 +386,7 @@ fn dav_error(app: &App, token: &str, e: DavError) -> Resp {
             unlock_form(token, false)
         }
         DavError::Forbidden => plain(403, "Forbidden"),
+        DavError::TooManyRequests => plain(429, "Too many attempts, try again later"),
         DavError::TooLarge => plain(502, "This folder is too large to list"),
         DavError::NotFound | DavError::RangeNotSatisfiable(_) => not_found(),
         DavError::Other => plain(502, "The file server did not answer, try again later"),
@@ -531,8 +550,18 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
             {
                 h.push(cr);
             }
-            let reader: Box<dyn Read + Send> = Box::new(d.reader);
             let length = d.length.and_then(|l| usize::try_from(l).ok());
+            // tiny_http buffers unknown-length bodies in RAM when framing falls back to identity
+            let te_identity = req
+                .headers()
+                .iter()
+                .filter(|h| h.field.equiv("TE"))
+                .any(|h| h.value.as_str().to_ascii_lowercase().contains("identity"));
+            if length.is_none() && (*req.http_version() <= (1, 0) || te_identity) {
+                drop(d);
+                return plain(502, "The file server did not answer, try again later");
+            }
+            let reader: Box<dyn Read + Send> = Box::new(d.reader);
             let resp = Response::new(
                 StatusCode(d.status),
                 with_security(h, CSP_FILE),
@@ -565,14 +594,20 @@ fn unlock(app: &App, req: &mut Request, token: &str, ip: &str, client_key: &str)
     }) {
         return plain(403, "Forbidden");
     }
+    if req.body_length().is_some_and(|l| l > 4096) {
+        return unlock_form(token, true);
+    }
     let mut body = String::new();
     if req
         .as_reader()
-        .take(4096)
+        .take(4097)
         .read_to_string(&mut body)
         .is_err()
     {
         return not_found();
+    }
+    if body.len() > 4096 {
+        return unlock_form(token, true);
     }
     let Some(password) = body
         .split('&')
@@ -652,5 +687,16 @@ mod tests {
             rate_limit_key("2001:db8:abcd:12::1"),
             rate_limit_key("2001:db8:abcd:13::1")
         );
+    }
+
+    #[test]
+    fn header_rejects_control_chars_and_accepts_normal_ascii() {
+        assert!(header("Content-Type", "text/plain; charset=utf-8").is_some());
+        assert!(header("X-Tab", "a\tb").is_some());
+        for bad in ["a\rb", "a\nb", "a\0b", "a\r\nb", "a\x7fb"] {
+            assert!(header("X-Test", bad).is_none(), "value {bad:?}");
+            assert!(header(bad, "ok").is_none(), "name {bad:?}");
+        }
+        assert!(header("Bad Name", "ok").is_none());
     }
 }

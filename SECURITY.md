@@ -8,7 +8,7 @@ Do not open a public issue for security vulnerabilities. Report them privately t
 
 A hardened systemd unit is provided at [deploy/nextcloud-share-proxy.service](deploy/nextcloud-share-proxy.service). Put runtime configuration in `/etc/nextcloud-share-proxy.env` (mode `0600`, owned by `root:root`; systemd reads it before dropping privileges for `DynamicUser=yes`).
 
-Run the proxy behind a reverse proxy that terminates TLS, rate-limits `POST /s/*/unlock` and general traffic, limits concurrent connections, and enforces client read timeouts (`tiny_http` spawns a thread per open connection without per-client read timeouts).
+Run the proxy behind a reverse proxy that terminates TLS, rate-limits `POST /s/*/unlock` and general traffic, limits concurrent connections, enforces client read timeouts (`tiny_http` spawns a thread per open connection without per-client read timeouts), caps request body sizes to a few KiB (`client_max_body_size 4k` / `request_body { max_size 4KB }`), and speaks HTTP/1.1 upstream (`proxy_http_version 1.1`) while stripping `TE`.
 
 ## Security verification
 
