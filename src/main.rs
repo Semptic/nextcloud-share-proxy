@@ -1,9 +1,7 @@
 //! nextcloud-share-proxy: serves Nextcloud public shares (`/s/<token>`) without exposing Nextcloud to the internet.
 //! Nextcloud only ever receives requests this program builds itself (see dav.rs). Read-only: no upload, no editing.
 
-mod dav;
-mod session;
-mod validate;
+use nextcloud_share_proxy::{dav, session, validate};
 
 use dav::{DavError, Entry, Upstream};
 use session::Sessions;
@@ -134,6 +132,21 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
         IpAddr::V4(_) => ip,
+    }
+}
+
+/// Groups IPv6 addresses by `/64` prefix for rate limiting and per-client session quotas,
+/// while unwrapping IPv4-mapped IPv6 addresses to IPv4.
+fn rate_limit_key(ip: &str) -> String {
+    let Ok(addr) = ip.parse::<IpAddr>() else {
+        return ip.to_string();
+    };
+    match canonical_ip(addr) {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
     }
 }
 
@@ -327,8 +340,9 @@ fn handle(app: &App, mut request: Request) {
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
     let method = request.method().clone();
     let ip = client_ip(app, &request);
+    let key = rate_limit_key(&ip);
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let Some(_slot) = ClientSlot::take(app, &ip) else {
+    let Some(_slot) = ClientSlot::take(app, &key) else {
         let _ = request.respond(plain(503, "Busy"));
         return;
     };
@@ -339,7 +353,7 @@ fn handle(app: &App, mut request: Request) {
             download(app, &request, token, query, &ip)
         }
         (Method::Post, ["s", token, "unlock"]) if valid_token(token) => {
-            unlock(app, &mut request, token, &ip)
+            unlock(app, &mut request, token, &ip, &key)
         }
         _ => not_found(),
     };
@@ -544,7 +558,13 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
     }
 }
 
-fn unlock(app: &App, req: &mut Request, token: &str, ip: &str) -> Resp {
+fn unlock(app: &App, req: &mut Request, token: &str, ip: &str, client_key: &str) -> Resp {
+    if req.headers().iter().any(|h| {
+        h.field.equiv("Sec-Fetch-Site")
+            && h.value.as_str().trim().eq_ignore_ascii_case("cross-site")
+    }) {
+        return plain(403, "Forbidden");
+    }
     let mut body = String::new();
     if req
         .as_reader()
@@ -582,7 +602,7 @@ fn unlock(app: &App, req: &mut Request, token: &str, ip: &str) -> Resp {
             Err(e) => return dav_error(app, token, e),
         }
     }
-    let Some(id) = app.sessions.create(token, &password, ip) else {
+    let Some(id) = app.sessions.create(token, &password, client_key) else {
         return plain(503, "Busy");
     };
     let cookie = format!(
@@ -610,4 +630,27 @@ fn see_other(token: &str, cookie: Option<&str>) -> Resp {
         Some(0),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rate_limit_key_groups_ipv6_by_64_and_unwraps_mapped_v4() {
+        assert_eq!(rate_limit_key("1.2.3.4"), "1.2.3.4");
+        assert_eq!(rate_limit_key("::ffff:1.2.3.4"), "1.2.3.4");
+        assert_eq!(
+            rate_limit_key("2001:db8:abcd:0012::1"),
+            "2001:db8:abcd:12::/64"
+        );
+        assert_eq!(
+            rate_limit_key("2001:db8:abcd:0012:ffff:ffff:ffff:ffff"),
+            "2001:db8:abcd:12::/64"
+        );
+        assert_ne!(
+            rate_limit_key("2001:db8:abcd:12::1"),
+            rate_limit_key("2001:db8:abcd:13::1")
+        );
+    }
 }

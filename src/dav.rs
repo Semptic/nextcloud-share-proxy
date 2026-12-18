@@ -3,8 +3,10 @@
 //! except a validated Range and the client address (X-Forwarded-For).
 
 use crate::validate::{encode_path, percent_decode};
+use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
-use quick_xml::Reader;
+use quick_xml::name::{Namespace, ResolveResult};
+use quick_xml::reader::NsReader;
 use std::io::Read;
 use std::time::Duration;
 
@@ -19,6 +21,8 @@ pub struct Upstream {
 
 /// Largest multistatus body read from Nextcloud; a bigger one is refused instead of being cut short.
 const MAX_PROPFIND_BYTES: u64 = 32 * 1024 * 1024;
+const DAV_NS: &str = "DAV:";
+const NC_NS: &str = "http://nextcloud.org/ns";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DavError {
@@ -173,67 +177,233 @@ impl Upstream {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Field {
+    None,
+    Href,
+    Status,
+    Size,
+    Display,
+    Hide,
+}
+
+fn is_ok_status(status: &str) -> bool {
+    let trimmed = status.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let Some(version) = parts.next() else {
+        return true;
+    };
+    let Some(code) = parts.next() else {
+        return false;
+    };
+    version.starts_with("HTTP/") && matches!(code.parse::<u16>(), Ok(200..=299))
+}
+
+fn is_safe_name(name: &str) -> bool {
+    name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c == '\0' || c == '\\' || c == '/' || c.is_control())
+}
+
 /// Parse a WebDAV multistatus. The first response is the requested item itself, the rest are its children.
 /// Returns entries named by the last path segment of their href (or `displayname` for the share root of a file share).
 /// `marker` is the href prefix of the share, `<base path>/public.php/dav/files/<token>`.
 pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
-    let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let mut reader = NsReader::from_str(xml);
     let mut entries = Vec::new();
     let (mut href, mut is_dir, mut size) = (String::new(), false, 0u64);
     let (mut display, mut hide) = (String::new(), false);
-    let mut field = "";
-    let mut in_response = false;
+    let (mut ps_status, mut ps_is_dir, mut ps_size) = (String::new(), false, String::new());
+    let (mut ps_display, mut ps_hide) = (String::new(), String::new());
+    let mut field = Field::None;
+    let mut field_depth = 0usize;
+    let mut depth = 0usize;
+    let mut multistatus_depth: Option<usize> = None;
+    let mut response_depth: Option<usize> = None;
+    let mut propstat_depth: Option<usize> = None;
+    let mut prop_depth: Option<usize> = None;
+    let mut resourcetype_depth: Option<usize> = None;
     loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) => {
-                let name = e.local_name();
-                match name.as_ref() {
-                    b"response" => {
-                        in_response = true;
+        let Ok((ns, event)) = reader.read_resolved_event() else {
+            return None;
+        };
+        let ns_uri = match ns {
+            ResolveResult::Bound(Namespace(uri)) => Some(uri),
+            _ => None,
+        };
+        match event {
+            Event::Start(e) => {
+                let parent_depth = depth;
+                depth += 1;
+                if field != Field::None {
+                    continue;
+                }
+                let local = e.local_name().into_inner();
+                match (ns_uri, local) {
+                    (Some(DAV_NS), "multistatus") if multistatus_depth.is_none() => {
+                        multistatus_depth = Some(depth);
+                    }
+                    (Some(DAV_NS), "response")
+                        if multistatus_depth == Some(parent_depth) && response_depth.is_none() =>
+                    {
+                        response_depth = Some(depth);
                         href.clear();
                         is_dir = false;
                         size = 0;
                         display.clear();
                         hide = false;
                     }
-                    b"href" if in_response => field = "href",
-                    b"getcontentlength" if in_response => field = "size",
-                    b"displayname" if in_response => field = "display",
-                    b"hide-download" if in_response => field = "hide",
-                    b"collection" if in_response => is_dir = true,
-                    _ => {}
-                }
-            }
-            Ok(Event::Empty(e)) => {
-                if in_response && e.local_name().as_ref() == b"collection" {
-                    is_dir = true;
-                }
-            }
-            Ok(Event::Text(t)) => {
-                let text = t.unescape().ok()?.to_string();
-                match field {
-                    "href" => href = text,
-                    "size" => size = text.parse().unwrap_or(0),
-                    "display" => display = text,
-                    "hide" => hide = text == "true" || text == "1",
-                    _ => {}
-                }
-            }
-            Ok(Event::End(e)) => {
-                field = "";
-                if e.local_name().as_ref() == b"response" {
-                    in_response = false;
-                    let mut e = entry_from(&href, marker, is_dir, size)?;
-                    if e.name.is_empty() {
-                        e.name = display.clone();
+                    (Some(DAV_NS), "href") if response_depth == Some(parent_depth) => {
+                        href.clear();
+                        field = Field::Href;
+                        field_depth = depth;
                     }
-                    e.hide_download = hide;
-                    entries.push(e);
+                    (Some(DAV_NS), "propstat")
+                        if response_depth == Some(parent_depth) && propstat_depth.is_none() =>
+                    {
+                        propstat_depth = Some(depth);
+                        ps_status.clear();
+                        ps_is_dir = false;
+                        ps_size.clear();
+                        ps_display.clear();
+                        ps_hide.clear();
+                    }
+                    (Some(DAV_NS), "status") if propstat_depth == Some(parent_depth) => {
+                        ps_status.clear();
+                        field = Field::Status;
+                        field_depth = depth;
+                    }
+                    (Some(DAV_NS), "prop")
+                        if propstat_depth == Some(parent_depth) && prop_depth.is_none() =>
+                    {
+                        prop_depth = Some(depth);
+                    }
+                    (Some(DAV_NS), "resourcetype")
+                        if prop_depth == Some(parent_depth) && resourcetype_depth.is_none() =>
+                    {
+                        resourcetype_depth = Some(depth);
+                    }
+                    (Some(DAV_NS), "collection") if resourcetype_depth == Some(parent_depth) => {
+                        ps_is_dir = true;
+                    }
+                    (Some(DAV_NS), "getcontentlength") if prop_depth == Some(parent_depth) => {
+                        ps_size.clear();
+                        field = Field::Size;
+                        field_depth = depth;
+                    }
+                    (Some(DAV_NS), "displayname") if prop_depth == Some(parent_depth) => {
+                        ps_display.clear();
+                        field = Field::Display;
+                        field_depth = depth;
+                    }
+                    (Some(NC_NS), "hide-download") if prop_depth == Some(parent_depth) => {
+                        ps_hide.clear();
+                        field = Field::Hide;
+                        field_depth = depth;
+                    }
+                    _ => {}
                 }
             }
-            Ok(Event::Eof) => break,
-            Err(_) => return None,
+            Event::Empty(e) => {
+                if field == Field::None
+                    && ns_uri == Some(DAV_NS)
+                    && e.local_name().into_inner() == "collection"
+                    && resourcetype_depth == Some(depth)
+                {
+                    ps_is_dir = true;
+                }
+            }
+            Event::Text(t) => {
+                if field != Field::None && field_depth == depth {
+                    let text = t.into_inner();
+                    match field {
+                        Field::Href => href.push_str(&text),
+                        Field::Status => ps_status.push_str(&text),
+                        Field::Size => ps_size.push_str(&text),
+                        Field::Display => ps_display.push_str(&text),
+                        Field::Hide => ps_hide.push_str(&text),
+                        Field::None => {}
+                    }
+                }
+            }
+            Event::GeneralRef(r) => {
+                if field != Field::None && field_depth == depth {
+                    let mut buf = [0u8; 4];
+                    let text = match r.resolve_char_ref().ok()? {
+                        Some(ch) => ch.encode_utf8(&mut buf) as &str,
+                        None => resolve_predefined_entity(&r)?,
+                    };
+                    match field {
+                        Field::Href => href.push_str(text),
+                        Field::Status => ps_status.push_str(text),
+                        Field::Size => ps_size.push_str(text),
+                        Field::Display => ps_display.push_str(text),
+                        Field::Hide => ps_hide.push_str(text),
+                        Field::None => {}
+                    }
+                }
+            }
+            Event::CData(c) => {
+                if field != Field::None && field_depth == depth {
+                    let text = c.into_inner();
+                    match field {
+                        Field::Href => href.push_str(&text),
+                        Field::Status => ps_status.push_str(&text),
+                        Field::Size => ps_size.push_str(&text),
+                        Field::Display => ps_display.push_str(&text),
+                        Field::Hide => ps_hide.push_str(&text),
+                        Field::None => {}
+                    }
+                }
+            }
+            Event::End(_) => {
+                if field != Field::None && field_depth == depth {
+                    field = Field::None;
+                    field_depth = 0;
+                }
+                if resourcetype_depth == Some(depth) {
+                    resourcetype_depth = None;
+                } else if prop_depth == Some(depth) {
+                    prop_depth = None;
+                } else if propstat_depth == Some(depth) {
+                    propstat_depth = None;
+                    if is_ok_status(&ps_status) {
+                        if ps_is_dir {
+                            is_dir = true;
+                        }
+                        if let Ok(n) = ps_size.trim().parse::<u64>() {
+                            size = n;
+                        }
+                        let ps_display_trimmed = ps_display.trim();
+                        if !ps_display_trimmed.is_empty() {
+                            display = ps_display_trimmed.to_string();
+                        }
+                        if matches!(ps_hide.trim(), "true" | "1") {
+                            hide = true;
+                        }
+                    }
+                } else if response_depth == Some(depth) {
+                    response_depth = None;
+                    let mut entry = entry_from(href.trim(), marker, is_dir, size)?;
+                    if entry.name.is_empty() && !display.is_empty() {
+                        if !is_safe_name(&display) {
+                            return None;
+                        }
+                        entry.name = std::mem::take(&mut display);
+                    }
+                    entry.hide_download = hide;
+                    entries.push(entry);
+                } else if multistatus_depth == Some(depth) {
+                    multistatus_depth = None;
+                }
+                depth = depth.checked_sub(1)?;
+            }
+            Event::Eof => break,
             _ => {}
         }
     }
@@ -258,12 +428,20 @@ fn entry_from(href: &str, marker: &str, is_dir: bool, size: u64) -> Option<Entry
     if !(rest.is_empty() || rest.starts_with('/')) {
         return None;
     }
+    for seg in rest.split('/') {
+        if !seg.is_empty() && !is_safe_name(seg) {
+            return None;
+        }
+    }
     let name = rest
         .trim_end_matches('/')
         .rsplit('/')
         .next()
         .unwrap_or("")
         .to_string();
+    if !name.is_empty() && !is_safe_name(&name) {
+        return None;
+    }
     Some(Entry {
         name,
         is_dir,
@@ -366,5 +544,86 @@ mod tests {
         let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>http://my.example/public.php/dav/files/abcdefghijklmno/sub//file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>4</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"#;
         let e = parse_multistatus(xml, "/public.php/dav/files/abcdefghijklmno").unwrap();
         assert_eq!(e[0].name, "file.txt");
+    }
+
+    #[test]
+    fn unescapes_entities_and_preserves_split_text() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}</d:href><d:propstat><d:prop><d:displayname>a &amp; b.txt</d:displayname><d:getcontentlength>12<!-- c -->34</d:getcontentlength></d:prop></d:propstat></d:response><d:response><d:href>{m}/x&amp;y.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>7</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        let e = parse_multistatus(&xml, m).unwrap();
+        assert_eq!(e[0].name, "a & b.txt");
+        assert_eq!(e[0].size, 1234);
+        assert_eq!(e[1].name, "x&y.txt");
+        assert_eq!(e[1].size, 7);
+    }
+
+    #[test]
+    fn handles_cdata_without_unescaping() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}</d:href><d:propstat><d:prop><d:displayname><![CDATA[a&amp;b.txt]]></d:displayname></d:prop></d:propstat></d:response><d:response><d:href><![CDATA[{m}/c&d.txt]]></d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        let e = parse_multistatus(&xml, m).unwrap();
+        assert_eq!(e[0].name, "a&amp;b.txt");
+        assert_eq!(e[1].name, "c&d.txt");
+    }
+
+    #[test]
+    fn ignores_non_2xx_propstat() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:response><d:href>{m}</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:displayname>secret.pdf</d:displayname><d:getcontentlength>42</d:getcontentlength><nc:hide-download>true</nc:hide-download></d:prop></d:propstat><d:propstat><d:status>HTTP/1.1 404 Not Found</d:status><d:prop><d:displayname>other.pdf</d:displayname><d:getcontentlength>999</d:getcontentlength><nc:hide-download>false</nc:hide-download></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        let e = parse_multistatus(&xml, m).unwrap();
+        assert_eq!(e[0].name, "secret.pdf");
+        assert_eq!(e[0].size, 42);
+        assert!(e[0].hide_download);
+    }
+
+    #[test]
+    fn ignores_wrong_xml_namespace() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns" xmlns:x="http://evil.example"><d:response><d:href>{m}/f.txt</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><nc:hide-download>true</nc:hide-download><x:hide-download>false</x:hide-download></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        let e = parse_multistatus(&xml, m).unwrap();
+        assert!(e[0].hide_download);
+    }
+
+    #[test]
+    fn nested_element_does_not_clear_field() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:response><d:href><a>ignored</a>{m}/ok.txt</d:href><d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><nc:hide-download><a>false</a>true</nc:hide-download></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        let e = parse_multistatus(&xml, m).unwrap();
+        assert_eq!(e[0].name, "ok.txt");
+        assert!(e[0].hide_download);
+    }
+
+    #[test]
+    fn rejects_unsafe_entry_names() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+        for bad_href in [
+            format!("{m}/%00bad"),
+            format!("{m}/a%5Cb"),
+            format!("{m}/.."),
+            format!("{m}/%2e%2e"),
+            format!("{m}/a%0Ab"),
+            format!("{m}/sub/../../etc/passwd"),
+        ] {
+            let xml = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{bad_href}</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response></d:multistatus>"#
+            );
+            assert!(parse_multistatus(&xml, m).is_none(), "{bad_href}");
+        }
+        for bad_display in ["..", ".", "a/b", "a\\b", "a\nb"] {
+            let xml = format!(
+                r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}</d:href><d:propstat><d:prop><d:displayname>{bad_display}</d:displayname></d:prop></d:propstat></d:response></d:multistatus>"#
+            );
+            assert!(parse_multistatus(&xml, m).is_none(), "{bad_display:?}");
+        }
     }
 }

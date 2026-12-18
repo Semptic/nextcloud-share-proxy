@@ -1,0 +1,42 @@
+[Unit]
+Description=nextcloud-share-proxy (read-only Nextcloud public share front)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/nextcloud-share-proxy
+EnvironmentFile=/etc/nextcloud-share-proxy.env
+Restart=on-failure
+RestartSec=3s
+
+# Hardening
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# /dev/urandom remains available under PrivateDevices=yes for unlock session IDs.
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+UMask=0077
+MemoryMax=512M
+TasksMax=256
+# PrivateNetwork=yes is intentionally omitted: the proxy must listen on
+# loopback/LAN and reach Nextcloud over TCP.
+
+[Install]
+WantedBy=multi-user.target

@@ -2,14 +2,20 @@ name: release
 on:
   push:
     tags: ["v*"]
-permissions:
-  contents: write
+# Note: Action references use major version tags; pin to full commit SHAs via Dependabot/Renovate.
+permissions: {}
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
-      - run: rustup target add x86_64-unknown-linux-musl
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+          components: clippy
+      - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl
       - run: |

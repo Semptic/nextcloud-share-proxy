@@ -426,3 +426,26 @@ fn invalid_trusted_proxy_stops_startup() {
         .unwrap();
     assert!(!status.success());
 }
+
+#[test]
+fn unlock_rejects_cross_site_fetch_metadata() {
+    let (_g, port, log) = start();
+    let cross = agent()
+        .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
+        .set("Sec-Fetch-Site", "cross-site")
+        .send_string("password=secret");
+    assert!(matches!(cross, Err(ureq::Error::Status(403, _))));
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "upstream was contacted: {:?}",
+        log.lock().unwrap()
+    );
+
+    let same = agent()
+        .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
+        .set("Sec-Fetch-Site", "same-origin")
+        .send_string("password=secret")
+        .unwrap();
+    assert_eq!(same.status(), 303);
+    assert!(same.header("Set-Cookie").is_some());
+}

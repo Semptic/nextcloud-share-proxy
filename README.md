@@ -25,18 +25,18 @@ Not served on purpose: upload and file drop, previews, zip downloads, editing, t
   bytes, or the path is deeper than 32. They are re-encoded per segment into a fixed upstream URL
   `<base>/public.php/dav/files/<token>/<path>`.
 - **Upstream requests** use only `PROPFIND`, `GET` and `HEAD`, with a fixed `Host`. No client header is forwarded except a
-  validated single `Range` and the client address as `X-Forwarded-For` (the last entry of the trusted proxy's header, the
+  validated single `Range` (inverted ranges are rejected) and the full client IP as `X-Forwarded-For` (the last entry of the trusted proxy's header, the
   one it appended; earlier entries come from the client and are ignored). `Cookie`,
   `Authorization` and all other headers are never forwarded. Redirects are not followed.
 - **Passwords** are checked against Nextcloud, then kept in server memory under a random 256-bit session id (TTL, capped
-  count, at most 20 per client address with oldest evicted on overflow). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token.
+  count, at most 20 per client key with oldest evicted on overflow). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token. `POST /s/<token>/unlock` rejects `Sec-Fetch-Site: cross-site`.
 - **Same-origin safety** (when the proxy and the full app share a hostname, e.g. through split DNS): files are always served as
   `application/octet-stream`, `Content-Disposition: attachment`, `nosniff` and `CSP: sandbox`. All HTML is generated here and
   escaped; there is no JavaScript.
 - **Hidden downloads:** before a download the proxy asks Nextcloud for `nc:hide-download` and refuses with `403` when it
-  is set; the pages then show no download links.
+  is set; the pages then show no download links. `parse_multistatus` checks XML namespaces and `propstat` status codes before trusting parsed entries.
 - **Resources:** bodies are streamed (preserving `Content-Length`), upstream timeouts are set, PROPFIND answers over 32 MiB are refused, a fixed worker pool runs at most 64
-  requests at once and 8 per client address (`503` beyond that). Client sockets get 30 s write timeouts on Linux; enforce client read timeouts in the front reverse proxy.
+  requests at once and 8 per client key (`503` beyond that). For both concurrency and session limits, IPv6 addresses are grouped by `/64` (the full client IP is still forwarded in `X-Forwarded-For`). Client sockets get 30 s write timeouts on Linux; enforce client read timeouts in the front reverse proxy.
 
 Put it behind a reverse proxy that rate-limits `POST /s/*/unlock` and the rest, runs an IP blocker, and limits connections
 and enforces client read timeouts: tiny_http starts one thread per open connection and does not expose per-client read timeouts.
@@ -67,3 +67,5 @@ cargo build --release --target x86_64-unknown-linux-musl   # static binary, what
 The tests use a fake Nextcloud. Before relying on it, try real shares: a file share, a folder share, a password share and a
 share with download disabled (including nested files inside a folder share: check whether Nextcloud sets `nc:hide-download` on child entries or blocks `GET` with `403`).
 Tested against the Nextcloud public WebDAV endpoint `/public.php/dav/files/<token>`.
+
+For vulnerability reporting, security checks, and deployment hardening, see [SECURITY.md](SECURITY.md) and [deploy/nextcloud-share-proxy.service](deploy/nextcloud-share-proxy.service).

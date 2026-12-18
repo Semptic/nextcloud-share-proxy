@@ -84,10 +84,30 @@ pub fn valid_range(value: &str) -> bool {
     let Some(rest) = value.strip_prefix("bytes=") else {
         return false;
     };
-    let mut parts = rest.splitn(2, '-');
-    let (a, b) = (parts.next().unwrap_or(""), parts.next().unwrap_or("x"));
+    let Some((a, b)) = rest.split_once('-') else {
+        return false;
+    };
     let digits = |s: &str| s.len() <= 18 && s.bytes().all(|c| c.is_ascii_digit());
-    (digits(a) && digits(b)) && !(a.is_empty() && b.is_empty())
+    if !digits(a) || !digits(b) || (a.is_empty() && b.is_empty()) {
+        return false;
+    }
+    let start = if a.is_empty() {
+        None
+    } else {
+        match a.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => return false,
+        }
+    };
+    let end = if b.is_empty() {
+        None
+    } else {
+        match b.parse::<u64>() {
+            Ok(n) => Some(n),
+            Err(_) => return false,
+        }
+    };
+    !matches!((start, end), (Some(s), Some(e)) if s > e)
 }
 
 /// A file name that is safe in a Content-Disposition header (RFC 5987 encoded form).
@@ -148,6 +168,8 @@ mod tests {
         assert!(parse_path("a\\b").is_none());
         assert!(parse_path("a/\0").is_none());
         assert!(parse_path("a/\n").is_none());
+        assert!(parse_path("a/\r").is_none());
+        assert!(parse_path("a/\x1b").is_none());
         assert!(parse_path(&"a/".repeat(40)).is_none());
     }
 
@@ -165,10 +187,15 @@ mod tests {
     #[test]
     fn ranges() {
         assert!(valid_range("bytes=0-99"));
+        assert!(valid_range("bytes=5-5"));
+        assert!(valid_range("bytes=0-999999999999999999"));
         assert!(valid_range("bytes=100-"));
         assert!(valid_range("bytes=-500"));
+        assert!(!valid_range("bytes=100-50"));
+        assert!(!valid_range("bytes=0-9999999999999999999"));
         assert!(!valid_range("bytes=0-1,5-6"));
         assert!(!valid_range("bytes=-"));
+        assert!(!valid_range("bytes=abc"));
         assert!(!valid_range("items=0-1"));
     }
 
@@ -176,6 +203,8 @@ mod tests {
     fn headers_and_html() {
         let d = disposition("x\"; evil=1.txt");
         assert!(!d.contains("\"; evil"));
+        let ctrl = disposition("a\r\nb\x00\x1b.txt");
+        assert!(!ctrl.chars().any(|c| c.is_control()));
         assert_eq!(
             escape_html("<a href=\"x\">&'"),
             "&lt;a href=&quot;x&quot;&gt;&amp;&#39;"
