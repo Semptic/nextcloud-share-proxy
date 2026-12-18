@@ -29,17 +29,17 @@ Not served on purpose: upload and file drop, previews, zip downloads, editing, t
   one it appended; earlier entries come from the client and are ignored). `Cookie`,
   `Authorization` and all other headers are never forwarded. Redirects are not followed.
 - **Passwords** are checked against Nextcloud, then kept in server memory under a random 256-bit session id (TTL, capped
-  count, at most 20 per client address). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token.
+  count, at most 20 per client address with oldest evicted on overflow). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token.
 - **Same-origin safety** (when the proxy and the full app share a hostname, e.g. through split DNS): files are always served as
   `application/octet-stream`, `Content-Disposition: attachment`, `nosniff` and `CSP: sandbox`. All HTML is generated here and
   escaped; there is no JavaScript.
 - **Hidden downloads:** before a download the proxy asks Nextcloud for `nc:hide-download` and refuses with `403` when it
   is set; the pages then show no download links.
-- **Resources:** bodies are streamed, upstream timeouts are set, PROPFIND answers over 32 MiB are refused, at most 64
-  requests run at once and 8 per client address (`503` beyond that). Client sockets get 30 s read/write timeouts on Linux.
+- **Resources:** bodies are streamed (preserving `Content-Length`), upstream timeouts are set, PROPFIND answers over 32 MiB are refused, a fixed worker pool runs at most 64
+  requests at once and 8 per client address (`503` beyond that). Client sockets get 30 s write timeouts on Linux; enforce client read timeouts in the front reverse proxy.
 
 Put it behind a reverse proxy that rate-limits `POST /s/*/unlock` and the rest, runs an IP blocker, and limits connections
-and enforces client timeouts: tiny_http starts one thread per open connection and has no timeouts of its own.
+and enforces client read timeouts: tiny_http starts one thread per open connection and does not expose per-client read timeouts.
 
 ## Configuration (environment)
 
@@ -48,7 +48,7 @@ and enforces client timeouts: tiny_http starts one thread per open connection an
 | `NCSP_LISTEN` | `127.0.0.1:8081` | address to listen on |
 | `NCSP_UPSTREAM` | `http://127.0.0.1` | Nextcloud base URL, plain HTTP on the same host is intended; a sub-path such as `/nextcloud` works |
 | `NCSP_UPSTREAM_HOST` | `localhost` | `Host` header sent to Nextcloud (must be a trusted domain) |
-| `NCSP_TRUSTED_PROXY` | unset | peer IP whose `X-Forwarded-For` is believed |
+| `NCSP_TRUSTED_PROXY` | unset | peer IP whose `X-Forwarded-For` is believed (invalid value stops startup) |
 | `NCSP_SESSION_SECONDS` | `3600` | unlock session lifetime, 1 to 2592000 (30 days); anything else stops startup |
 
 Nextcloud throttles failed share passwords per client IP. Set `trusted_proxies` to the proxy's address in Nextcloud's
@@ -65,5 +65,5 @@ cargo build --release --target x86_64-unknown-linux-musl   # static binary, what
 ## Verify against a real Nextcloud
 
 The tests use a fake Nextcloud. Before relying on it, try real shares: a file share, a folder share, a password share and a
-share with download disabled (what Nextcloud returns for that one, and that the proxy does not hand the file out anyway).
+share with download disabled (including nested files inside a folder share: check whether Nextcloud sets `nc:hide-download` on child entries or blocks `GET` with `403`).
 Tested against the Nextcloud public WebDAV endpoint `/public.php/dav/files/<token>`.

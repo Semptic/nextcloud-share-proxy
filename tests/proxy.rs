@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Child, Command};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -7,13 +7,17 @@ const TOKEN: &str = "abcdefghijklmno";
 type Log = Arc<Mutex<Vec<(String, String, Vec<(String, String)>)>>>;
 
 const PTOKEN: &str = "pppppppppppppppp";
+const PTOKEN2: &str = "qqqqqqqqqqqqqqqq";
 /// a share with "hide download" set
 const HTOKEN: &str = "hhhhhhhhhhhhhhh";
+/// larger than tiny_http's 32 KiB default chunked_threshold
+const BIG_LEN: usize = 40 * 1024;
 
 struct Guard(Child);
 impl Drop for Guard {
     fn drop(&mut self) {
         let _ = self.0.kill();
+        let _ = self.0.wait();
     }
 }
 
@@ -47,7 +51,12 @@ fn fake_upstream(log: Log) -> u16 {
                 .push((req.method().to_string(), url.clone(), hdrs));
             // "pppp...:secret" -> cHBwcHBwcHBwcHBwcHBwcDpzZWNyZXQ=
             let protected = url.contains(PTOKEN);
+            let protected2 = url.contains(PTOKEN2);
             if protected && auth != "Basic cHBwcHBwcHBwcHBwcHBwcDpzZWNyZXQ=" {
+                let _ = req.respond(tiny_http::Response::empty(401));
+                continue;
+            }
+            if protected2 {
                 let _ = req.respond(tiny_http::Response::empty(401));
                 continue;
             }
@@ -82,6 +91,10 @@ fn fake_upstream(log: Log) -> u16 {
                         "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}</d:multistatus>",
                         res(&format!("{base}/a%20%3Cb%3E.txt"), false, 5)
                     ),
+                    "/big.bin" => format!(
+                        "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}</d:multistatus>",
+                        res(&format!("{base}/big.bin"), false, BIG_LEN as u64)
+                    ),
                     _ => {
                         let _ = req.respond(tiny_http::Response::empty(404));
                         continue;
@@ -100,6 +113,16 @@ fn fake_upstream(log: Log) -> u16 {
                 } else {
                     let _ = req.respond(tiny_http::Response::from_string("hello"));
                 }
+            } else if rest == "/big.bin" {
+                let resp = tiny_http::Response::new(
+                    tiny_http::StatusCode(200),
+                    vec![],
+                    std::io::Cursor::new(vec![b'x'; BIG_LEN]),
+                    Some(BIG_LEN),
+                    None,
+                )
+                .with_chunked_threshold(usize::MAX);
+                let _ = req.respond(resp);
             } else {
                 let _ = req.respond(tiny_http::Response::empty(404));
             }
@@ -201,6 +224,8 @@ fn everything_else_is_404_and_never_reaches_upstream() {
         &format!("/s/{TOKEN}/d?path=%2F..%2F..%2Fetc"),
         &format!("/s/{TOKEN}/d?path=%2F%2e%2e%2Fx"),
         &format!("/s/{TOKEN}?path=a%5Cb"),
+        &format!("/s/{TOKEN}?path=%zz"),
+        &format!("/s/{TOKEN}/d?path=%zz"),
         &format!("/s/{TOKEN}/authenticate"),
         &format!("/s/{TOKEN}/download"),
     ] {
@@ -238,21 +263,25 @@ fn upstream_gets_no_client_cookie_and_only_dav_requests() {
 
 #[test]
 fn password_flow() {
-    let (_g, port, _) = start();
+    let (_g, port, log) = start();
     let (status, _, body) = get(port, &format!("/s/{PTOKEN}"));
     assert_eq!(status, 401);
     assert!(body.contains("type=\"password\""));
-    // wrong password
+    log.lock().unwrap().clear();
+    // wrong password hits upstream only once (no extra empty-password probe)
     let wrong = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
         .send_string("password=nope");
     assert!(matches!(wrong, Err(ureq::Error::Status(401, _))));
-    // right password sets a host-only session cookie, never the password
+    assert_eq!(log.lock().unwrap().len(), 1);
+    log.lock().unwrap().clear();
+    // right password sets a host-only session cookie, never the password, and skips redundant probe
     let ok = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
         .send_string("password=secret")
         .unwrap();
     assert_eq!(ok.status(), 303);
+    assert_eq!(log.lock().unwrap().len(), 1);
     let cookie = ok.header("Set-Cookie").unwrap().to_string();
     assert!(
         cookie.contains("HttpOnly")
@@ -267,13 +296,24 @@ fn password_flow() {
         .call()
         .unwrap();
     assert_eq!(opened.status(), 200);
-    // the same cookie does not unlock another share
+    // the same cookie does not unlock another password-protected share
     let other = agent()
-        .get(&format!("http://127.0.0.1:{port}/s/{TOKEN}"))
+        .get(&format!("http://127.0.0.1:{port}/s/{PTOKEN2}"))
         .set("Cookie", &pair)
-        .call()
-        .unwrap();
-    assert_eq!(other.status(), 200);
+        .call();
+    assert!(matches!(other, Err(ureq::Error::Status(401, _))));
+    // also works when the session cookie arrives in a second Cookie header (e.g. HTTP/2 proxy)
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let raw_req = format!(
+        "GET /s/{PTOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: nc_session=other\r\nCookie: {pair}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(raw_req.as_bytes()).unwrap();
+    let mut raw_resp = String::new();
+    stream.read_to_string(&mut raw_resp).unwrap();
+    assert!(
+        raw_resp.starts_with("HTTP/1.1 200"),
+        "expected 200 with split Cookie headers, got: {raw_resp}"
+    );
 }
 
 fn request(
@@ -357,4 +397,32 @@ fn unlocking_a_share_without_password_creates_no_session() {
         .unwrap();
     assert_eq!(r.status(), 303);
     assert!(r.header("Set-Cookie").is_none());
+}
+
+#[test]
+fn large_download_preserves_content_length() {
+    let (_g, port, _) = start();
+    let path = format!("/s/{TOKEN}/d?path=%2Fbig.bin");
+    for method in ["HEAD", "GET"] {
+        let (status, headers) = request(port, method, &path, &[]);
+        assert_eq!(status, 200, "{method}");
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("content-length")
+                    && v == &BIG_LEN.to_string()),
+            "{method} missing Content-Length: {headers:?}"
+        );
+    }
+}
+
+#[test]
+fn invalid_trusted_proxy_stops_startup() {
+    let port = free_port();
+    let status = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
+        .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
+        .env("NCSP_TRUSTED_PROXY", "not-an-ip")
+        .status()
+        .unwrap();
+    assert!(!status.success());
 }

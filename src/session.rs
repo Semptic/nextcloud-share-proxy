@@ -16,11 +16,17 @@ struct Session {
     password: String,
     ip: String,
     expires: Instant,
+    seq: u64,
+}
+
+struct Store {
+    map: HashMap<String, Session>,
+    next_seq: u64,
 }
 
 pub struct Sessions {
     ttl: Duration,
-    map: Mutex<HashMap<String, Session>>,
+    store: Mutex<Store>,
 }
 
 impl Sessions {
@@ -28,26 +34,42 @@ impl Sessions {
     pub fn new(ttl: Duration) -> Self {
         Sessions {
             ttl: ttl.min(MAX_TTL),
-            map: Mutex::new(HashMap::new()),
+            store: Mutex::new(Store {
+                map: HashMap::new(),
+                next_seq: 0,
+            }),
         }
     }
 
-    /// A new session for `ip`, or None when the total or this address's limit is reached.
+    /// A new session for `ip`. When `ip` already holds `MAX_PER_IP` sessions, its oldest one is evicted so NAT/repeat
+    /// unlocks keep working while memory per address stays bounded. Returns `None` only when `MAX_SESSIONS` is full.
     pub fn create(&self, token: &str, password: &str, ip: &str) -> Option<String> {
         let id = random_id()?;
-        let mut m = self.map.lock().ok()?;
+        let mut store = self.store.lock().ok()?;
         let now = Instant::now();
-        m.retain(|_, s| s.expires > now);
-        if m.len() >= MAX_SESSIONS || m.values().filter(|s| s.ip == ip).count() >= MAX_PER_IP {
+        store.map.retain(|_, s| s.expires > now);
+        while store.map.values().filter(|s| s.ip == ip).count() >= MAX_PER_IP {
+            let oldest = store
+                .map
+                .iter()
+                .filter(|(_, s)| s.ip == ip)
+                .min_by_key(|(_, s)| (s.expires, s.seq))
+                .map(|(k, _)| k.clone())?;
+            store.map.remove(&oldest);
+        }
+        if store.map.len() >= MAX_SESSIONS {
             return None;
         }
-        m.insert(
+        let seq = store.next_seq;
+        store.next_seq = store.next_seq.wrapping_add(1);
+        store.map.insert(
             id.clone(),
             Session {
                 token: token.to_string(),
                 password: password.to_string(),
                 ip: ip.to_string(),
                 expires: now + self.ttl,
+                seq,
             },
         );
         Some(id)
@@ -55,8 +77,8 @@ impl Sessions {
 
     /// The password for this id, only if the session belongs to the same share token and has not expired.
     pub fn password(&self, id: &str, token: &str) -> Option<String> {
-        let m = self.map.lock().ok()?;
-        let s = m.get(id)?;
+        let store = self.store.lock().ok()?;
+        let s = store.map.get(id)?;
         (s.token == token && s.expires > Instant::now()).then(|| s.password.clone())
     }
 
@@ -92,12 +114,20 @@ mod tests {
     }
 
     #[test]
-    fn one_address_cannot_take_all_sessions() {
+    fn one_address_evicts_oldest_and_cannot_take_all_sessions() {
         let s = Sessions::new(Duration::from_secs(60));
-        for _ in 0..MAX_PER_IP {
-            assert!(s.create("tokenA", "pw", "1.2.3.4").is_some());
+        let mut ids = Vec::new();
+        for _ in 0..MAX_PER_IP + 3 {
+            ids.push(s.create("tokenA", "pw", "1.2.3.4").unwrap());
         }
-        assert!(s.create("tokenA", "pw", "1.2.3.4").is_none());
+        // the earliest 3 sessions were evicted; the newest MAX_PER_IP stay live
+        for id in &ids[..3] {
+            assert!(s.password(id, "tokenA").is_none());
+        }
+        for id in &ids[3..] {
+            assert_eq!(s.password(id, "tokenA").as_deref(), Some("pw"));
+        }
+        assert_eq!(s.store.lock().unwrap().map.len(), MAX_PER_IP);
         assert!(s.create("tokenA", "pw", "5.6.7.8").is_some());
     }
 

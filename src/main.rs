@@ -12,7 +12,7 @@ use std::io::{Cursor, Read};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use validate::{
     disposition, encode_path, escape_html, parse_path, percent_decode, valid_range, valid_token,
@@ -21,11 +21,18 @@ use validate::{
 type Resp = Response<Box<dyn Read + Send + 'static>>;
 
 const MAX_CONCURRENT: usize = 64;
+/// Extra worker threads dedicated to replying `503 Busy` when all `MAX_CONCURRENT` slots are taken,
+/// so overload never spawns unbounded OS threads.
+const BUSY_WORKERS: usize = 16;
 /// Requests one client address may have running at once, so a few clients cannot hold every slot.
 const MAX_PER_CLIENT: usize = 8;
-/// Socket read/write timeout for client connections: idle keep-alive connections, stalled headers and clients that stop
-/// reading a download are dropped after this long without progress.
-const CLIENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Socket write timeout for client connections: clients that stop reading a download are dropped after this long.
+/// (Read timeouts are not set on the listener because `SO_RCVTIMEO` on a listening socket also times out `accept(2)`
+/// on Linux, which exits tiny_http's accept loop.)
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long we remember that a share token returned 401, so `unlock` does not send a redundant empty-password probe.
+const PASSWORD_REQUIRED_TTL: Duration = Duration::from_secs(300);
+const MAX_KNOWN_PROTECTED: usize = 2000;
 const CSP_PAGE: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 const CSP_FILE: &str = "sandbox; default-src 'none'";
 
@@ -34,6 +41,55 @@ struct App {
     sessions: Sessions,
     trusted_proxy: Option<IpAddr>,
     per_client: Mutex<HashMap<String, usize>>,
+    password_required: Mutex<HashMap<String, Instant>>,
+}
+
+impl App {
+    fn note_password_required(&self, token: &str) {
+        let Ok(mut m) = self.password_required.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        m.retain(|_, exp| *exp > now);
+        if m.len() >= MAX_KNOWN_PROTECTED && !m.contains_key(token) {
+            if let Some(oldest) = m
+                .iter()
+                .min_by_key(|(_, exp)| **exp)
+                .map(|(k, _)| k.clone())
+            {
+                m.remove(&oldest);
+            }
+        }
+        m.insert(token.to_string(), now + PASSWORD_REQUIRED_TTL);
+    }
+
+    fn is_known_password_required(&self, token: &str) -> bool {
+        let Ok(m) = self.password_required.lock() else {
+            return false;
+        };
+        m.get(token).is_some_and(|exp| *exp > Instant::now())
+    }
+}
+
+/// Holds one of the global `MAX_CONCURRENT` slots until dropped.
+struct ActiveSlot<'a> {
+    active: &'a AtomicUsize,
+}
+
+impl<'a> ActiveSlot<'a> {
+    fn take(active: &'a AtomicUsize) -> Option<Self> {
+        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT {
+            active.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(ActiveSlot { active })
+    }
+}
+
+impl Drop for ActiveSlot<'_> {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Holds one of a client's MAX_PER_CLIENT slots until dropped.
@@ -74,13 +130,27 @@ fn env(name: &str, default: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| default.to_string())
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        IpAddr::V4(_) => ip,
+    }
+}
+
 fn main() {
     let listen = env("NCSP_LISTEN", "127.0.0.1:8081");
     let upstream = env("NCSP_UPSTREAM", "http://127.0.0.1");
     let host = env("NCSP_UPSTREAM_HOST", "localhost");
-    let trusted_proxy = std::env::var("NCSP_TRUSTED_PROXY")
-        .ok()
-        .and_then(|v| v.parse().ok());
+    let trusted_proxy = match std::env::var("NCSP_TRUSTED_PROXY") {
+        Ok(v) if !v.is_empty() => match v.parse::<IpAddr>() {
+            Ok(ip) => Some(canonical_ip(ip)),
+            Err(_) => {
+                eprintln!("NCSP_TRUSTED_PROXY must be an IP address, got {v:?}");
+                std::process::exit(1);
+            }
+        },
+        _ => None,
+    };
     let ttl_raw = env("NCSP_SESSION_SECONDS", "3600");
     let ttl = match ttl_raw.parse::<u64>() {
         Ok(t) if t > 0 && t <= session::MAX_TTL.as_secs() => t,
@@ -97,47 +167,46 @@ fn main() {
         sessions: Sessions::new(Duration::from_secs(ttl)),
         trusted_proxy,
         per_client: Mutex::new(HashMap::new()),
+        password_required: Mutex::new(HashMap::new()),
     });
-    let server = listen_with_timeouts(&listen)
+    let server = listen_with_write_timeout(&listen)
         .and_then(|l| Server::from_listener(l, None).map_err(|e| e.to_string()))
         .unwrap_or_else(|e| {
             eprintln!("cannot listen on {listen}: {e}");
             std::process::exit(1);
         });
     eprintln!("nextcloud-share-proxy listening on {listen}, upstream {upstream} as {host}");
+    let server = Arc::new(server);
     let active = Arc::new(AtomicUsize::new(0));
+    let total_workers = MAX_CONCURRENT + BUSY_WORKERS;
+    for _ in 1..total_workers {
+        let (server, app, active) = (server.clone(), app.clone(), active.clone());
+        std::thread::spawn(move || worker(&server, &app, &active));
+    }
+    worker(&server, &app, &active);
+}
+
+fn worker(server: &Server, app: &App, active: &AtomicUsize) {
     for request in server.incoming_requests() {
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT {
-            active.fetch_sub(1, Ordering::SeqCst);
-            // never write to a client on this thread: tiny_http makes a response wait for the previous one on the
-            // same connection, which could block the whole loop. The socket timeouts bound how long this thread lives.
-            std::thread::spawn(move || {
-                let _ = request.respond(plain(503, "Busy"));
-            });
+        let Some(_slot) = ActiveSlot::take(active) else {
+            let _ = request.respond(plain(503, "Busy"));
             continue;
-        }
-        let (app, active) = (app.clone(), active.clone());
-        std::thread::spawn(move || {
-            handle(&app, request);
-            active.fetch_sub(1, Ordering::SeqCst);
-        });
+        };
+        handle(app, request);
     }
 }
 
-/// A listening socket with read and write timeouts, since tiny_http sets none on client connections itself. Linux copies
-/// SO_RCVTIMEO and SO_SNDTIMEO from the listener to accepted sockets; macOS does not, so there only the reverse proxy's
-/// timeouts protect against idle and slow clients.
-fn listen_with_timeouts(addr: &str) -> Result<TcpListener, String> {
+/// A listening socket with a write timeout, since tiny_http sets none on client connections itself. Linux copies
+/// `SO_SNDTIMEO` from the listener to accepted sockets; macOS does not, and `SO_RCVTIMEO` must not be set on the
+/// listener because Linux applies it to `accept(2)` too (which would exit tiny_http's accept thread on idle).
+fn listen_with_write_timeout(addr: &str) -> Result<TcpListener, String> {
     use socket2::{Domain, Socket, Type};
     let addr: SocketAddr = addr.parse().map_err(|e| format!("{e}"))?;
     let socket =
         Socket::new(Domain::for_address(addr), Type::STREAM, None).map_err(|e| e.to_string())?;
     socket.set_reuse_address(true).map_err(|e| e.to_string())?;
     socket
-        .set_read_timeout(Some(CLIENT_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    socket
-        .set_write_timeout(Some(CLIENT_TIMEOUT))
+        .set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))
         .map_err(|e| e.to_string())?;
     socket.bind(&addr.into()).map_err(|e| e.to_string())?;
     socket.listen(1024).map_err(|e| e.to_string())?;
@@ -214,7 +283,7 @@ fn not_found() -> Resp {
 }
 
 fn client_ip(app: &App, req: &Request) -> String {
-    let peer = req.remote_addr().map(|a| a.ip());
+    let peer = req.remote_addr().map(|a| canonical_ip(a.ip()));
     if peer.is_some() && peer == app.trusted_proxy {
         // the trusted proxy appends the address it saw; everything before that is whatever the client sent
         let forwarded = req
@@ -228,7 +297,8 @@ fn client_ip(app: &App, req: &Request) -> String {
                     .next()
                     .map(|s| s.trim().to_string())
             })
-            .and_then(|s| s.parse::<IpAddr>().ok());
+            .and_then(|s| s.parse::<IpAddr>().ok())
+            .map(canonical_ip);
         if let Some(ip) = forwarded {
             return ip.to_string();
         }
@@ -236,26 +306,20 @@ fn client_ip(app: &App, req: &Request) -> String {
     peer.map_or_else(|| "127.0.0.1".to_string(), |p| p.to_string())
 }
 
-fn cookie_value(req: &Request, name: &str) -> Option<String> {
-    let all = req
-        .headers()
-        .iter()
-        .find(|h| h.field.equiv("Cookie"))?
-        .value
-        .as_str()
-        .to_string();
-    all.split(';')
-        .filter_map(|c| c.trim().split_once('='))
-        .find(|(k, _)| *k == name)
-        .map(|(_, v)| v.to_string())
-}
-
-fn query_param(query: &str, key: &str) -> Option<String> {
-    query
+fn query_param(query: &str, key: &str) -> Result<Option<String>, ()> {
+    let Some((_, v)) = query
         .split('&')
         .filter_map(|p| p.split_once('='))
         .find(|(k, _)| *k == key)
-        .and_then(|(_, v)| percent_decode(v, true))
+    else {
+        return Ok(None);
+    };
+    percent_decode(v, true).map(Some).ok_or(())
+}
+
+fn path_segments(query: &str) -> Option<Vec<String>> {
+    let raw = query_param(query, "path").ok()?.unwrap_or_default();
+    parse_path(&raw)
 }
 
 fn handle(app: &App, mut request: Request) {
@@ -283,9 +347,12 @@ fn handle(app: &App, mut request: Request) {
 }
 
 /// The page for an upstream error. A 401 asks for the password.
-fn dav_error(token: &str, e: DavError) -> Resp {
+fn dav_error(app: &App, token: &str, e: DavError) -> Resp {
     match e {
-        DavError::Unauthorized => unlock_form(token, false),
+        DavError::Unauthorized => {
+            app.note_password_required(token);
+            unlock_form(token, false)
+        }
         DavError::Forbidden => plain(403, "Forbidden"),
         DavError::TooLarge => plain(502, "This folder is too large to list"),
         DavError::NotFound | DavError::RangeNotSatisfiable(_) => not_found(),
@@ -294,8 +361,14 @@ fn dav_error(token: &str, e: DavError) -> Resp {
 }
 
 fn password_for(app: &App, req: &Request, token: &str) -> String {
-    cookie_value(req, &format!("ncsp_{token}"))
-        .and_then(|id| app.sessions.password(&id, token))
+    let cookie_name = format!("ncsp_{token}");
+    req.headers()
+        .iter()
+        .filter(|h| h.field.equiv("Cookie"))
+        .flat_map(|h| h.value.as_str().split(';'))
+        .filter_map(|c| c.trim().split_once('='))
+        .filter(|(k, _)| *k == cookie_name)
+        .find_map(|(_, v)| app.sessions.password(v, token))
         .unwrap_or_default()
 }
 
@@ -312,13 +385,13 @@ fn unlock_form(token: &str, wrong: bool) -> Resp {
 }
 
 fn view(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Resp {
-    let Some(segments) = parse_path(&query_param(query, "path").unwrap_or_default()) else {
+    let Some(segments) = path_segments(query) else {
         return not_found();
     };
     let password = password_for(app, req, token);
-    let entries = match app.up.propfind(token, &password, &segments, 0, ip) {
+    let entries = match app.up.propfind(token, &password, &segments, 1, ip) {
         Ok(e) => e,
-        Err(e) => return dav_error(token, e),
+        Err(e) => return dav_error(app, token, e),
     };
     let me = &entries[0];
     let enc = encode_path(&segments);
@@ -343,19 +416,10 @@ fn view(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Resp {
         );
         return html(200, &name, &body, vec![]);
     }
-    let children = match app.up.propfind(token, &password, &segments, 1, ip) {
-        Ok(e) => e,
-        Err(e) => return dav_error(token, e),
-    };
     html(
         200,
         "Shared folder",
-        &listing(
-            token,
-            &segments,
-            &children[1.min(children.len())..],
-            me.hide_download,
-        ),
+        &listing(token, &segments, &entries[1..], me.hide_download),
         vec![],
     )
 }
@@ -402,14 +466,14 @@ fn listing(token: &str, here: &[String], children: &[Entry], hide_download: bool
 }
 
 fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Resp {
-    let Some(segments) = parse_path(&query_param(query, "path").unwrap_or_default()) else {
+    let Some(segments) = path_segments(query) else {
         return not_found();
     };
     let password = password_for(app, req, token);
     // ask first: the real name (also for a file share, whose path is empty), folders, and "hide download"
     let me = match app.up.propfind(token, &password, &segments, 0, ip) {
         Ok(mut e) => e.swap_remove(0),
-        Err(e) => return dav_error(token, e),
+        Err(e) => return dav_error(app, token, e),
     };
     if me.is_dir {
         return not_found();
@@ -454,13 +518,20 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
                 h.push(cr);
             }
             let reader: Box<dyn Read + Send> = Box::new(d.reader);
-            Response::new(
+            let length = d.length.and_then(|l| usize::try_from(l).ok());
+            let resp = Response::new(
                 StatusCode(d.status),
                 with_security(h, CSP_FILE),
                 reader,
-                d.length.map(|l| l as usize),
+                length,
                 None,
-            )
+            );
+            // keep Content-Length instead of switching to chunked encoding above tiny_http's 32 KiB default
+            if length.is_some() {
+                resp.with_chunked_threshold(usize::MAX)
+            } else {
+                resp
+            }
         }
         Err(DavError::RangeNotSatisfiable(cr)) => {
             let mut r = plain(416, "Range not satisfiable");
@@ -469,7 +540,7 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
             }
             r
         }
-        Err(e) => dav_error(token, e),
+        Err(e) => dav_error(app, token, e),
     }
 }
 
@@ -494,16 +565,22 @@ fn unlock(app: &App, req: &mut Request, token: &str, ip: &str) -> Resp {
     if password.is_empty() || password.len() > 512 {
         return unlock_form(token, true);
     }
-    // a share that opens without a password gets no session: sessions are only for shares that asked for one
-    match app.up.propfind(token, "", &[], 0, ip) {
-        Ok(_) => return see_other(token, None),
-        Err(DavError::Unauthorized) => {}
-        Err(e) => return dav_error(token, e),
-    }
+    // check the submitted password first so a wrong password only hits Nextcloud once
     match app.up.propfind(token, &password, &[], 0, ip) {
         Ok(_) => {}
-        Err(DavError::Unauthorized) => return unlock_form(token, true),
-        Err(e) => return dav_error(token, e),
+        Err(DavError::Unauthorized) => {
+            app.note_password_required(token);
+            return unlock_form(token, true);
+        }
+        Err(e) => return dav_error(app, token, e),
+    }
+    // a share that opens without a password gets no session; skip the probe if we already saw a 401 for this token
+    if !app.is_known_password_required(token) {
+        match app.up.propfind(token, "", &[], 0, ip) {
+            Ok(_) => return see_other(token, None),
+            Err(DavError::Unauthorized) => app.note_password_required(token),
+            Err(e) => return dav_error(app, token, e),
+        }
     }
     let Some(id) = app.sessions.create(token, &password, ip) else {
         return plain(503, "Busy");

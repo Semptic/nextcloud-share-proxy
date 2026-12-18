@@ -38,7 +38,6 @@ pub struct Entry {
     pub name: String,
     pub is_dir: bool,
     pub size: u64,
-    pub modified: String,
     /// the share has "hide download" set (Nextcloud's `nc:hide-download`)
     pub hide_download: bool,
 }
@@ -110,7 +109,7 @@ impl Upstream {
         depth: u8,
         client_ip: &str,
     ) -> Result<Vec<Entry>, DavError> {
-        let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getcontentlength/><d:getlastmodified/><d:displayname/><nc:hide-download/></d:prop></d:propfind>"#;
+        let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getcontentlength/><d:displayname/><nc:hide-download/></d:prop></d:propfind>"#;
         let resp = self
             .agent
             .request("PROPFIND", &self.url(token, segments))
@@ -121,6 +120,9 @@ impl Upstream {
             .set("X-Forwarded-For", client_ip)
             .send_string(body)
             .map_err(Self::map_err)?;
+        if resp.status() != 207 {
+            return Err(DavError::Other);
+        }
         let mut raw = Vec::new();
         resp.into_reader()
             .take(MAX_PROPFIND_BYTES + 1)
@@ -178,8 +180,7 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut entries = Vec::new();
-    let (mut href, mut is_dir, mut size, mut modified) =
-        (String::new(), false, 0u64, String::new());
+    let (mut href, mut is_dir, mut size) = (String::new(), false, 0u64);
     let (mut display, mut hide) = (String::new(), false);
     let mut field = "";
     let mut in_response = false;
@@ -193,13 +194,11 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                         href.clear();
                         is_dir = false;
                         size = 0;
-                        modified.clear();
                         display.clear();
                         hide = false;
                     }
                     b"href" if in_response => field = "href",
                     b"getcontentlength" if in_response => field = "size",
-                    b"getlastmodified" if in_response => field = "modified",
                     b"displayname" if in_response => field = "display",
                     b"hide-download" if in_response => field = "hide",
                     b"collection" if in_response => is_dir = true,
@@ -207,7 +206,7 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                if e.local_name().as_ref() == b"collection" {
+                if in_response && e.local_name().as_ref() == b"collection" {
                     is_dir = true;
                 }
             }
@@ -216,7 +215,6 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                 match field {
                     "href" => href = text,
                     "size" => size = text.parse().unwrap_or(0),
-                    "modified" => modified = text,
                     "display" => display = text,
                     "hide" => hide = text == "true" || text == "1",
                     _ => {}
@@ -226,7 +224,7 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                 field = "";
                 if e.local_name().as_ref() == b"response" {
                     in_response = false;
-                    let mut e = entry_from(&href, marker, is_dir, size, &modified)?;
+                    let mut e = entry_from(&href, marker, is_dir, size)?;
                     if e.name.is_empty() {
                         e.name = display.clone();
                     }
@@ -246,14 +244,15 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
     }
 }
 
-fn entry_from(href: &str, marker: &str, is_dir: bool, size: u64, modified: &str) -> Option<Entry> {
+fn entry_from(href: &str, marker: &str, is_dir: bool, size: u64) -> Option<Entry> {
     // href looks like <marker>/a/b.txt (possibly with scheme and host); keep only the last segment
-    let path = href
-        .split("//")
-        .last()
-        .map(|h| h.find('/').map_or("", |i| &h[i..]))
-        .unwrap_or(href);
-    let path = if href.starts_with('/') { href } else { path };
+    let path = if href.starts_with('/') {
+        href
+    } else if let Some((_, after_scheme)) = href.split_once("://") {
+        after_scheme.find('/').map_or("", |i| &after_scheme[i..])
+    } else {
+        return None;
+    };
     let decoded = percent_decode(path, false)?;
     let rest = decoded.strip_prefix(marker)?;
     if !(rest.is_empty() || rest.starts_with('/')) {
@@ -269,7 +268,6 @@ fn entry_from(href: &str, marker: &str, is_dir: bool, size: u64, modified: &str)
         name,
         is_dir,
         size,
-        modified: modified.to_string(),
         hide_download: false,
     })
 }
@@ -326,7 +324,6 @@ mod tests {
                 name: "My File.txt".into(),
                 is_dir: false,
                 size: 12,
-                modified: "Mon, 01 Jan 2026 00:00:00 GMT".into(),
                 hide_download: false,
             }
         );
@@ -362,5 +359,12 @@ mod tests {
             Upstream::new("http://127.0.0.1:8080", "h").marker("t"),
             "/public.php/dav/files/t"
         );
+    }
+
+    #[test]
+    fn absolute_href_with_double_slash_in_path_still_parses() {
+        let xml = r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>http://my.example/public.php/dav/files/abcdefghijklmno/sub//file.txt</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>4</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"#;
+        let e = parse_multistatus(xml, "/public.php/dav/files/abcdefghijklmno").unwrap();
+        assert_eq!(e[0].name, "file.txt");
     }
 }
