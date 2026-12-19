@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 ureq = { version = "2", default-features = false }
 quick-xml = "0.42"
-socket2 = "0.5"
+socket2 = "0.6"
 
 [profile.release]
 opt-level = 3
