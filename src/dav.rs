@@ -77,7 +77,7 @@ pub enum DavError {
     NotFound,
     /// 416, with the upstream Content-Range (`bytes */<size>`) if there was one
     RangeNotSatisfiable(Option<String>),
-    /// 429: rate-limited by upstream
+    /// 429, or 503 with MaxDelayReached: rate-limited by upstream
     TooManyRequests,
     /// the listing is larger than MAX_PROPFIND_BYTES
     TooLarge,
@@ -178,7 +178,7 @@ impl Upstream {
         format!("Basic {}", base64(format!("{token}:{password}").as_bytes()))
     }
 
-    fn map_status(resp: &ureq::http::Response<ureq::Body>) -> DavError {
+    fn map_status(resp: ureq::http::Response<ureq::Body>) -> DavError {
         match resp.status().as_u16() {
             401 => DavError::Unauthorized,
             403 | 405 => DavError::Forbidden,
@@ -190,6 +190,23 @@ impl Upstream {
                     .map(str::to_string),
             ),
             429 => DavError::TooManyRequests,
+            // Nextcloud wraps two cases in a 503: an unknown share token (ServiceUnavailable around NotFound) and its
+            // brute-force protection (MaxDelayReached); a 503 for any other reason stays an upstream failure
+            503 => Self::map_unavailable(resp),
+            _ => DavError::Other,
+        }
+    }
+
+    fn map_unavailable(resp: ureq::http::Response<ureq::Body>) -> DavError {
+        let mut head = String::new();
+        let read = resp
+            .into_body()
+            .into_reader()
+            .take(2048)
+            .read_to_string(&mut head);
+        match read {
+            Ok(_) if head.contains("MaxDelayReached") => DavError::TooManyRequests,
+            Ok(_) if head.contains("Exception\\NotFound") => DavError::NotFound,
             _ => DavError::Other,
         }
     }
@@ -218,7 +235,7 @@ impl Upstream {
         let req = req.body(body).map_err(|_| DavError::Other)?;
         let resp = self.agent.run(req).map_err(|_| DavError::Other)?;
         if resp.status().as_u16() != 207 {
-            return Err(Self::map_status(&resp));
+            return Err(Self::map_status(resp));
         }
         let limited = LimitedReader::new(resp.into_body().into_reader(), MAX_PROPFIND_BYTES);
         let reader = BufReader::with_capacity(8192, limited);
@@ -253,7 +270,7 @@ impl Upstream {
         let resp = req.call().map_err(|_| DavError::Other)?;
         let status = resp.status().as_u16();
         if status != 200 && status != 206 {
-            return Err(Self::map_status(&resp));
+            return Err(Self::map_status(resp));
         }
         let length = resp
             .headers()

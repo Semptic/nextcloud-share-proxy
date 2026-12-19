@@ -16,6 +16,12 @@ const HROOTTOKEN: &str = "hroothroothroot";
 const DTOKEN: &str = "ddddddddddddddd";
 /// a throttled share (returns 429)
 const RTOKEN: &str = "rrrrrrrrrrrrrrr";
+/// brute-force protection of Nextcloud: 503 with MaxDelayReached
+const BTOKEN: &str = "bbbbbbbbbbbbbbb";
+/// an unknown share token without a password: 503 around NotFound
+const NTOKEN: &str = "nnnnnnnnnnnnnnn";
+/// a 503 for another reason (maintenance)
+const STOKEN: &str = "sssssssssssssss";
 /// larger than tiny_http's 32 KiB default chunked_threshold
 const BIG_LEN: usize = 40 * 1024;
 
@@ -66,6 +72,21 @@ fn fake_upstream(log: Log) -> u16 {
             }
             if matches_token(RTOKEN) {
                 let _ = req.respond(tiny_http::Response::empty(429));
+                continue;
+            }
+            if matches_token(BTOKEN) {
+                let body = "<d:error xmlns:d=\"DAV:\"><s:exception>OCP\\Security\\Bruteforce\\MaxDelayReached</s:exception></d:error>";
+                let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(503));
+                continue;
+            }
+            if matches_token(NTOKEN) {
+                let body = "<d:error xmlns:d=\"DAV:\"><s:exception>Sabre\\DAV\\Exception\\ServiceUnavailable</s:exception><s:message>Sabre\\DAV\\Exception\\NotFound: </s:message></d:error>";
+                let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(503));
+                continue;
+            }
+            if matches_token(STOKEN) {
+                let _ = req
+                    .respond(tiny_http::Response::from_string("maintenance").with_status_code(503));
                 continue;
             }
             let protected = matches_token(PTOKEN);
@@ -795,6 +816,14 @@ fn file_drop_405_and_throttled_429_are_mapped() {
     let (_g, port, _) = start();
     assert_eq!(get(port, &format!("/s/{DTOKEN}")).0, 403);
     assert_eq!(get(port, &format!("/s/{RTOKEN}")).0, 429);
+}
+
+#[test]
+fn nextcloud_503_is_mapped_by_its_cause() {
+    let (_g, port, _) = start();
+    assert_eq!(get(port, &format!("/s/{NTOKEN}")).0, 404);
+    assert_eq!(get(port, &format!("/s/{BTOKEN}")).0, 429);
+    assert_eq!(get(port, &format!("/s/{STOKEN}")).0, 502);
 }
 
 #[test]
