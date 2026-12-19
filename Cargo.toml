@@ -7,7 +7,7 @@ license = "AGPL-3.0-or-later"
 publish = false
 
 [dependencies]
-ureq = { version = "2", default-features = false }
+ureq = { version = "3", default-features = false }
 quick-xml = "0.42"
 socket2 = "0.5"
 
@@ -19,4 +19,4 @@ strip = true
 
 [dev-dependencies]
 tiny_http = "0.12"
-ureq = { version = "2", default-features = false }
+ureq = { version = "3", default-features = false }
