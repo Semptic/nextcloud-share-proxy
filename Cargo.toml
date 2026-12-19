@@ -1,6 +1,6 @@
 [package]
 name = "nextcloud-share-proxy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Read-only public share front for Nextcloud: the internet never talks to Nextcloud's PHP, only to this proxy"
 license = "AGPL-3.0-or-later"
