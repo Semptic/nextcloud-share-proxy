@@ -20,6 +20,9 @@ const MAX_HEADERS: usize = 64;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const BUSY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const LINGER_TIMEOUT: Duration = Duration::from_millis(250);
+const BUSY_LINGER_TIMEOUT: Duration = Duration::from_millis(50);
+const LINGER_MAX_BYTES: usize = 64 * 1024;
 const CHUNK_BUF_SIZE: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -261,6 +264,7 @@ pub fn serve<F>(
                 let _ = write_response(&mut stream, (1, 1), false, resp);
                 let _ = stream.flush();
                 let _ = stream.shutdown(Shutdown::Write);
+                linger_close(&mut stream, BUSY_LINGER_TIMEOUT);
             }));
         });
     }
@@ -331,10 +335,36 @@ where
     };
 
     // Keep any response guard (e.g. ClientSlot) alive until the full response is written and shut down.
-    let _guard = response.take_guard();
+    let guard = response.take_guard();
     let _ = write_response(&mut stream, version, is_head, response);
     let _ = stream.flush();
     let _ = stream.shutdown(Shutdown::Write);
+    drop(guard);
+    linger_close(&mut stream, LINGER_TIMEOUT);
+}
+
+/// RFC 9112 §9.6 bounded lingering close: after `shutdown(Shutdown::Write)`, briefly drain
+/// unread client bytes until EOF (`FIN`) so `close(2)` does not emit a TCP `RST` that destroys
+/// an early response (`400`/`401`/`403`/`431`/`503`) before the client reads it.
+fn linger_close(stream: &mut TcpStream, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut drained = 0usize;
+    let mut buf = [0u8; 4096];
+    while drained < LINGER_MAX_BYTES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < Duration::from_millis(1) {
+            break;
+        }
+        if stream.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => drained += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 enum ParseError {
@@ -922,5 +952,32 @@ mod tests {
             elapsed < Duration::from_millis(500),
             "total deadline reset on trickling body: elapsed={elapsed:?}"
         );
+    }
+
+    #[test]
+    fn early_response_without_reading_post_body_does_not_reset_connection() {
+        let (mut client, server) = tcp_pair();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let server_thread = std::thread::spawn(move || {
+            handle_connection(server, &|_req| error_response(403, "Forbidden"));
+        });
+
+        let body = vec![b'a'; 16 * 1024];
+        let head = format!(
+            "POST /s/test/unlock HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let _ = client.write_all(&body);
+        let _ = client.shutdown(Shutdown::Write);
+
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        server_thread.join().unwrap();
+        assert!(resp.starts_with("HTTP/1.1 403 Forbidden\r\n"), "{resp}");
+        assert!(resp.ends_with("\r\n\r\nForbidden"), "{resp}");
     }
 }

@@ -164,7 +164,10 @@ fn main() {
         eprintln!("cannot listen on {listen}: {e}");
         std::process::exit(1);
     });
-    eprintln!("nextcloud-share-proxy listening on {listen}, upstream {upstream} as {host}");
+    let actual_addr = listener
+        .local_addr()
+        .map_or_else(|_| listen.clone(), |a| a.to_string());
+    eprintln!("nextcloud-share-proxy listening on {actual_addr}, upstream {upstream} as {host}");
     let handler = Arc::new(move |req: Request| handle(&app, req));
     http::serve(
         listener,

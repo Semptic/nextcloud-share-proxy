@@ -1,5 +1,5 @@
-use std::io::{Read, Write};
-use std::process::{Child, Command};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,14 +25,6 @@ impl Drop for Guard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A fake Nextcloud: records (method, url, headers) of every request it gets.
@@ -196,24 +188,39 @@ fn fake_upstream(log: Log) -> u16 {
     port
 }
 
+fn spawn_proxy(upstream_port: u16) -> (Guard, u16) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
+        .env("NCSP_LISTEN", "127.0.0.1:0")
+        .env("NCSP_UPSTREAM", format!("http://127.0.0.1:{upstream_port}"))
+        .env("NCSP_UPSTREAM_HOST", "my.example")
+        .env("NCSP_TRUSTED_PROXY", "127.0.0.1")
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line).unwrap();
+    let addr_part = first_line
+        .strip_prefix("nextcloud-share-proxy listening on ")
+        .and_then(|s| s.split(',').next())
+        .unwrap_or_else(|| panic!("unexpected startup stderr: {first_line:?}"));
+    let port: u16 = addr_part
+        .parse::<std::net::SocketAddr>()
+        .unwrap_or_else(|e| panic!("bad listen addr {addr_part:?}: {e}"))
+        .port();
+    std::thread::spawn(move || {
+        let mut sink = std::io::sink();
+        let _ = std::io::copy(&mut reader, &mut sink);
+    });
+    (Guard(child), port)
+}
+
 fn start() -> (Guard, u16, Log) {
     let log = Arc::new(Mutex::new(Vec::new()));
     let up = fake_upstream(log.clone());
-    let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
-        .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
-        .env("NCSP_UPSTREAM", format!("http://127.0.0.1:{up}"))
-        .env("NCSP_UPSTREAM_HOST", "my.example")
-        .env("NCSP_TRUSTED_PROXY", "127.0.0.1")
-        .spawn()
-        .unwrap();
-    for _ in 0..50 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    (Guard(child), port, log)
+    let (guard, port) = spawn_proxy(up);
+    (guard, port, log)
 }
 
 fn agent() -> ureq::Agent {
@@ -682,9 +689,8 @@ fn large_download_preserves_content_length() {
 
 #[test]
 fn invalid_trusted_proxy_stops_startup() {
-    let port = free_port();
     let status = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
-        .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
+        .env("NCSP_LISTEN", "127.0.0.1:0")
         .env("NCSP_TRUSTED_PROXY", "not-an-ip")
         .status()
         .unwrap();
@@ -755,18 +761,16 @@ fn oversized_unlock_body_does_not_contact_upstream() {
 #[test]
 fn invalid_upstream_and_host_stop_startup() {
     for bad_upstream in ["https://example.com", "not-a-url"] {
-        let port = free_port();
         let status = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
-            .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NCSP_LISTEN", "127.0.0.1:0")
             .env("NCSP_UPSTREAM", bad_upstream)
             .status()
             .unwrap();
         assert!(!status.success(), "expected failure for {bad_upstream:?}");
     }
     for bad_host in ["", "bad/host", "bad host"] {
-        let port = free_port();
         let status = Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
-            .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NCSP_LISTEN", "127.0.0.1:0")
             .env("NCSP_UPSTREAM_HOST", bad_host)
             .status()
             .unwrap();
@@ -900,22 +904,7 @@ fn per_client_limit_holds_slots_until_streaming_finishes() {
         }
     });
 
-    let port = free_port();
-    let _g = Guard(
-        Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
-            .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
-            .env("NCSP_UPSTREAM", format!("http://127.0.0.1:{up_port}"))
-            .env("NCSP_UPSTREAM_HOST", "my.example")
-            .env("NCSP_TRUSTED_PROXY", "127.0.0.1")
-            .spawn()
-            .unwrap(),
-    );
-    for _ in 0..50 {
-        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let (_g, port) = spawn_proxy(up_port);
 
     let mut clients = Vec::with_capacity(MAX_PER_CLIENT);
     let mut releases = Vec::with_capacity(MAX_PER_CLIENT);
