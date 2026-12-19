@@ -1,11 +1,11 @@
 # cargo-deny configuration
 
 [graph]
-targets = ["x86_64-unknown-linux-musl"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 
 [advisories]
 yanked = "deny"
-unmaintained = "workspace"
+unmaintained = "all"
 ignore = []
 
 [licenses]

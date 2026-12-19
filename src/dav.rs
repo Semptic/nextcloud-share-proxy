@@ -7,7 +7,7 @@ use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
 use quick_xml::name::{Namespace, ResolveResult};
 use quick_xml::reader::NsReader;
-use std::io::Read;
+use std::io::{self, BufRead, BufReader, Read};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -20,9 +20,54 @@ pub struct Upstream {
 }
 
 /// Largest multistatus body read from Nextcloud; a bigger one is refused instead of being cut short.
-const MAX_PROPFIND_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_PROPFIND_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum number of `<d:response>` entries accepted from a single PROPFIND response.
+const MAX_ENTRIES: usize = 10_000;
+/// Maximum byte length buffered for any single parsed XML text field.
+const MAX_FIELD_BYTES: usize = 4096;
 const DAV_NS: &str = "DAV:";
 const NC_NS: &str = "http://nextcloud.org/ns";
+
+#[derive(Debug)]
+struct TooLargeError;
+
+impl std::fmt::Display for TooLargeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PROPFIND response exceeded byte limit")
+    }
+}
+
+impl std::error::Error for TooLargeError {}
+
+struct LimitedReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R> LimitedReader<R> {
+    fn new(inner: R, max_bytes: u64) -> Self {
+        LimitedReader {
+            inner,
+            remaining: max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        // Allow reading at most `remaining + 1` bytes so hitting the cap is detected distinctly from EOF.
+        let cap = (self.remaining.saturating_add(1)).min(buf.len() as u64) as usize;
+        let n = self.inner.read(&mut buf[..cap])?;
+        if n as u64 > self.remaining {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, TooLargeError));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DavError {
@@ -164,16 +209,9 @@ impl Upstream {
         if resp.status() != 207 {
             return Err(DavError::Other);
         }
-        let mut raw = Vec::new();
-        resp.into_reader()
-            .take(MAX_PROPFIND_BYTES + 1)
-            .read_to_end(&mut raw)
-            .map_err(|_| DavError::Other)?;
-        if raw.len() as u64 > MAX_PROPFIND_BYTES {
-            return Err(DavError::TooLarge);
-        }
-        let xml = String::from_utf8(raw).map_err(|_| DavError::Other)?;
-        parse_multistatus(&xml, &self.marker(token)).ok_or(DavError::Other)
+        let limited = LimitedReader::new(resp.into_reader(), MAX_PROPFIND_BYTES);
+        let reader = BufReader::with_capacity(8192, limited);
+        parse_multistatus_reader(reader, &self.marker(token))
     }
 
     /// GET the file, or HEAD it when `head` is set (then the reader yields nothing).
@@ -250,11 +288,29 @@ fn is_safe_name(name: &str) -> bool {
             .any(|c| c == '\0' || c == '\\' || c == '/' || c.is_control())
 }
 
+fn append_field(target: &mut String, text: &str) -> Result<(), DavError> {
+    if target.len().saturating_add(text.len()) > MAX_FIELD_BYTES {
+        return Err(DavError::TooLarge);
+    }
+    target.push_str(text);
+    Ok(())
+}
+
 /// Parse a WebDAV multistatus. The first response is the requested item itself, the rest are its children.
 /// Returns entries named by the last path segment of their href (or `displayname` for the share root of a file share).
 /// `marker` is the href prefix of the share, `<base path>/public.php/dav/files/<token>`.
 pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
-    let mut reader = NsReader::from_str(xml);
+    let limited = LimitedReader::new(xml.as_bytes(), MAX_PROPFIND_BYTES);
+    parse_multistatus_reader(BufReader::with_capacity(8192, limited), marker).ok()
+}
+
+/// Stream-parse a WebDAV multistatus from a buffered reader without buffering the full XML document in memory.
+pub fn parse_multistatus_reader<R: BufRead>(
+    input: R,
+    marker: &str,
+) -> Result<Vec<Entry>, DavError> {
+    let mut reader = NsReader::from_reader(input);
+    let mut buf = Vec::new();
     let mut entries = Vec::new();
     let (mut href, mut is_dir, mut size) = (String::new(), false, 0u64);
     let (mut display, mut hide) = (String::new(), false);
@@ -264,13 +320,21 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
     let mut field_depth = 0usize;
     let mut depth = 0usize;
     let mut multistatus_depth: Option<usize> = None;
+    let mut saw_multistatus = false;
     let mut response_depth: Option<usize> = None;
     let mut propstat_depth: Option<usize> = None;
     let mut prop_depth: Option<usize> = None;
     let mut resourcetype_depth: Option<usize> = None;
     loop {
-        let Ok((ns, event)) = reader.read_resolved_event() else {
-            return None;
+        buf.clear();
+        let (ns, event) = match reader.read_resolved_event_into(&mut buf) {
+            Ok(ev) => ev,
+            Err(quick_xml::Error::Io(ref e))
+                if e.get_ref().is_some_and(|inner| inner.is::<TooLargeError>()) =>
+            {
+                return Err(DavError::TooLarge);
+            }
+            Err(_) => return Err(DavError::Other),
         };
         let ns_uri = match ns {
             ResolveResult::Bound(Namespace(uri)) => Some(uri),
@@ -285,7 +349,10 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                 }
                 let local = e.local_name().into_inner();
                 match (ns_uri, local) {
-                    (Some(DAV_NS), "multistatus") if multistatus_depth.is_none() => {
+                    (Some(DAV_NS), "multistatus") => {
+                        if multistatus_depth.is_some() || saw_multistatus {
+                            return Err(DavError::Other);
+                        }
                         multistatus_depth = Some(depth);
                     }
                     (Some(DAV_NS), "response")
@@ -363,28 +430,28 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                 if field != Field::None && field_depth == depth {
                     let text = t.into_inner();
                     match field {
-                        Field::Href => href.push_str(&text),
-                        Field::Status => ps_status.push_str(&text),
-                        Field::Size => ps_size.push_str(&text),
-                        Field::Display => ps_display.push_str(&text),
-                        Field::Hide => ps_hide.push_str(&text),
+                        Field::Href => append_field(&mut href, &text)?,
+                        Field::Status => append_field(&mut ps_status, &text)?,
+                        Field::Size => append_field(&mut ps_size, &text)?,
+                        Field::Display => append_field(&mut ps_display, &text)?,
+                        Field::Hide => append_field(&mut ps_hide, &text)?,
                         Field::None => {}
                     }
                 }
             }
             Event::GeneralRef(r) => {
                 if field != Field::None && field_depth == depth {
-                    let mut buf = [0u8; 4];
-                    let text = match r.resolve_char_ref().ok()? {
-                        Some(ch) => ch.encode_utf8(&mut buf) as &str,
-                        None => resolve_predefined_entity(&r)?,
+                    let mut cbuf = [0u8; 4];
+                    let text = match r.resolve_char_ref().map_err(|_| DavError::Other)? {
+                        Some(ch) => ch.encode_utf8(&mut cbuf) as &str,
+                        None => resolve_predefined_entity(&r).ok_or(DavError::Other)?,
                     };
                     match field {
-                        Field::Href => href.push_str(text),
-                        Field::Status => ps_status.push_str(text),
-                        Field::Size => ps_size.push_str(text),
-                        Field::Display => ps_display.push_str(text),
-                        Field::Hide => ps_hide.push_str(text),
+                        Field::Href => append_field(&mut href, text)?,
+                        Field::Status => append_field(&mut ps_status, text)?,
+                        Field::Size => append_field(&mut ps_size, text)?,
+                        Field::Display => append_field(&mut ps_display, text)?,
+                        Field::Hide => append_field(&mut ps_hide, text)?,
                         Field::None => {}
                     }
                 }
@@ -393,11 +460,11 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                 if field != Field::None && field_depth == depth {
                     let text = c.into_inner();
                     match field {
-                        Field::Href => href.push_str(&text),
-                        Field::Status => ps_status.push_str(&text),
-                        Field::Size => ps_size.push_str(&text),
-                        Field::Display => ps_display.push_str(&text),
-                        Field::Hide => ps_hide.push_str(&text),
+                        Field::Href => append_field(&mut href, &text)?,
+                        Field::Status => append_field(&mut ps_status, &text)?,
+                        Field::Size => append_field(&mut ps_size, &text)?,
+                        Field::Display => append_field(&mut ps_display, &text)?,
+                        Field::Hide => append_field(&mut ps_hide, &text)?,
                         Field::None => {}
                     }
                 }
@@ -421,7 +488,8 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                             size = n;
                         }
                         if !ps_display.is_empty() {
-                            display = ps_display.clone();
+                            display.clear();
+                            display.push_str(&ps_display);
                         }
                         if matches!(ps_hide.trim(), "true" | "1") {
                             hide = true;
@@ -429,10 +497,14 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                     }
                 } else if response_depth == Some(depth) {
                     response_depth = None;
-                    let mut entry = entry_from(href.trim(), marker, is_dir, size)?;
+                    if entries.len() >= MAX_ENTRIES {
+                        return Err(DavError::TooLarge);
+                    }
+                    let mut entry =
+                        entry_from(href.trim(), marker, is_dir, size).ok_or(DavError::Other)?;
                     if entry.name.is_empty() && !display.is_empty() {
                         if !is_safe_name(&display) {
-                            return None;
+                            return Err(DavError::Other);
                         }
                         entry.name = std::mem::take(&mut display);
                     }
@@ -440,17 +512,18 @@ pub fn parse_multistatus(xml: &str, marker: &str) -> Option<Vec<Entry>> {
                     entries.push(entry);
                 } else if multistatus_depth == Some(depth) {
                     multistatus_depth = None;
+                    saw_multistatus = true;
                 }
-                depth = depth.checked_sub(1)?;
+                depth = depth.checked_sub(1).ok_or(DavError::Other)?;
             }
             Event::Eof => break,
             _ => {}
         }
     }
-    if entries.is_empty() {
-        None
+    if depth == 0 && saw_multistatus && !entries.is_empty() {
+        Ok(entries)
     } else {
-        Some(entries)
+        Err(DavError::Other)
     }
 }
 
@@ -715,5 +788,102 @@ mod tests {
             );
             assert!(parse_multistatus(&xml, m).is_none(), "{bad_display:?}");
         }
+    }
+
+    #[test]
+    fn streaming_parser_enforces_byte_entry_and_field_limits() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+
+        // Byte limit enforced by LimitedReader without buffering the entire stream
+        let xml = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}/ok.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        let tiny = LimitedReader::new(xml.as_bytes(), 16);
+        assert_eq!(
+            parse_multistatus_reader(BufReader::with_capacity(8, tiny), m),
+            Err(DavError::TooLarge)
+        );
+
+        // Exact limit succeeds
+        let exact = LimitedReader::new(xml.as_bytes(), xml.len() as u64);
+        assert!(parse_multistatus_reader(BufReader::with_capacity(64, exact), m).is_ok());
+
+        // Entry limit enforced
+        let mut many = String::from(r#"<d:multistatus xmlns:d="DAV:">"#);
+        for i in 0..=MAX_ENTRIES {
+            many.push_str(&format!(
+                r#"<d:response><d:href>{m}/f{i}</d:href></d:response>"#
+            ));
+        }
+        many.push_str("</d:multistatus>");
+        assert_eq!(
+            parse_multistatus_reader(BufReader::with_capacity(8192, many.as_bytes()), m),
+            Err(DavError::TooLarge)
+        );
+
+        // Oversized field value rejected
+        let long_name = "a".repeat(MAX_FIELD_BYTES + 1);
+        let big_field = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}</d:href><d:propstat><d:prop><d:displayname>{long_name}</d:displayname></d:prop></d:propstat></d:response></d:multistatus>"#
+        );
+        assert_eq!(
+            parse_multistatus_reader(BufReader::with_capacity(8192, big_field.as_bytes()), m),
+            Err(DavError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn rejects_truncated_unclosed_or_duplicate_multistatus() {
+        let m = "/public.php/dav/files/abcdefghijklmno";
+
+        // Missing closing </d:multistatus>
+        let unclosed_ms = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}/a.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response>"#
+        );
+        assert_eq!(
+            parse_multistatus_reader(BufReader::new(unclosed_ms.as_bytes()), m),
+            Err(DavError::Other)
+        );
+        assert!(parse_multistatus(&unclosed_ms, m).is_none());
+
+        // Truncated mid-second <d:response> after one complete response
+        let mid_second = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}/a.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response><d:response><d:href>{m}/b.txt"#
+        );
+        assert_eq!(
+            parse_multistatus_reader(BufReader::new(mid_second.as_bytes()), m),
+            Err(DavError::Other)
+        );
+        assert!(parse_multistatus(&mid_second, m).is_none());
+
+        // Trailing unclosed tag after </d:multistatus>
+        let trailing_unclosed = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}/a.txt</d:href><d:propstat><d:prop><d:resourcetype/></d:prop></d:propstat></d:response></d:multistatus><d:extra>"#
+        );
+        assert_eq!(
+            parse_multistatus_reader(BufReader::new(trailing_unclosed.as_bytes()), m),
+            Err(DavError::Other)
+        );
+        assert!(parse_multistatus(&trailing_unclosed, m).is_none());
+
+        // Second <d:multistatus> element
+        let duplicate_ms = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}/a.txt</d:href></d:response></d:multistatus><d:multistatus xmlns:d="DAV:"><d:response><d:href>{m}/b.txt</d:href></d:response></d:multistatus>"#
+        );
+        assert_eq!(
+            parse_multistatus_reader(BufReader::new(duplicate_ms.as_bytes()), m),
+            Err(DavError::Other)
+        );
+        assert!(parse_multistatus(&duplicate_ms, m).is_none());
+
+        // Nested <d:multistatus> inside an open <d:multistatus>
+        let nested_ms = format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:multistatus><d:response><d:href>{m}/a.txt</d:href></d:response></d:multistatus></d:multistatus>"#
+        );
+        assert_eq!(
+            parse_multistatus_reader(BufReader::new(nested_ms.as_bytes()), m),
+            Err(DavError::Other)
+        );
+        assert!(parse_multistatus(&nested_ms, m).is_none());
     }
 }

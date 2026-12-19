@@ -33,7 +33,9 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 UMask=0077
+# Streaming PROPFIND parsing is capped at 4 MiB / 10,000 entries per request.
 MemoryMax=512M
+# Fixed thread pool: 1 accept + 64 workers + 16 busy-reply workers = 81 threads.
 TasksMax=256
 # PrivateNetwork=yes is intentionally omitted: the proxy must listen on
 # loopback/LAN and reach Nextcloud over TCP.

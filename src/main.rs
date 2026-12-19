@@ -1,22 +1,21 @@
 //! nextcloud-share-proxy: serves Nextcloud public shares (`/s/<token>`) without exposing Nextcloud to the internet.
 //! Nextcloud only ever receives requests this program builds itself (see dav.rs). Read-only: no upload, no editing.
 
+mod http;
+
+use http::{Body, BodyError, Header, Method, Request, Response};
 use nextcloud_share_proxy::{dav, session, validate};
 
 use dav::{DavError, Entry, Upstream};
 use session::Sessions;
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
-use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fmt::Write as _;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use validate::{
     disposition, encode_path, escape_html, parse_path, percent_decode, valid_range, valid_token,
 };
-
-type Resp = Response<Box<dyn Read + Send + 'static>>;
 
 const MAX_CONCURRENT: usize = 64;
 /// Extra worker threads dedicated to replying `503 Busy` when all `MAX_CONCURRENT` slots are taken,
@@ -24,10 +23,6 @@ const MAX_CONCURRENT: usize = 64;
 const BUSY_WORKERS: usize = 16;
 /// Requests one client address may have running at once, so a few clients cannot hold every slot.
 const MAX_PER_CLIENT: usize = 8;
-/// Socket write timeout for client connections: clients that stop reading a download are dropped after this long.
-/// (Read timeouts are not set on the listener because `SO_RCVTIMEO` on a listening socket also times out `accept(2)`
-/// on Linux, which exits tiny_http's accept loop.)
-const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long we remember that a share token returned 401, so `unlock` does not send a redundant empty-password probe.
 const PASSWORD_REQUIRED_TTL: Duration = Duration::from_secs(300);
 const MAX_KNOWN_PROTECTED: usize = 2000;
@@ -69,35 +64,14 @@ impl App {
     }
 }
 
-/// Holds one of the global `MAX_CONCURRENT` slots until dropped.
-struct ActiveSlot<'a> {
-    active: &'a AtomicUsize,
-}
-
-impl<'a> ActiveSlot<'a> {
-    fn take(active: &'a AtomicUsize) -> Option<Self> {
-        if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT {
-            active.fetch_sub(1, Ordering::SeqCst);
-            return None;
-        }
-        Some(ActiveSlot { active })
-    }
-}
-
-impl Drop for ActiveSlot<'_> {
-    fn drop(&mut self) {
-        self.active.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 /// Holds one of a client's MAX_PER_CLIENT slots until dropped.
-struct ClientSlot<'a> {
-    app: &'a App,
+struct ClientSlot {
+    app: Arc<App>,
     ip: String,
 }
 
-impl<'a> ClientSlot<'a> {
-    fn take(app: &'a App, ip: &str) -> Option<Self> {
+impl ClientSlot {
+    fn take(app: &Arc<App>, ip: &str) -> Option<Self> {
         let mut m = app.per_client.lock().ok()?;
         let n = m.entry(ip.to_string()).or_insert(0);
         if *n >= MAX_PER_CLIENT {
@@ -105,13 +79,13 @@ impl<'a> ClientSlot<'a> {
         }
         *n += 1;
         Some(ClientSlot {
-            app,
+            app: Arc::clone(app),
             ip: ip.to_string(),
         })
     }
 }
 
-impl Drop for ClientSlot<'_> {
+impl Drop for ClientSlot {
     fn drop(&mut self) {
         if let Ok(mut m) = self.app.per_client.lock() {
             if let Some(n) = m.get_mut(&self.ip) {
@@ -186,64 +160,27 @@ fn main() {
         per_client: Mutex::new(HashMap::new()),
         password_required: Mutex::new(HashMap::new()),
     });
-    let server = listen_with_write_timeout(&listen)
-        .and_then(|l| Server::from_listener(l, None).map_err(|e| e.to_string()))
-        .unwrap_or_else(|e| {
-            eprintln!("cannot listen on {listen}: {e}");
-            std::process::exit(1);
-        });
+    let listener = http::bind(&listen).unwrap_or_else(|e| {
+        eprintln!("cannot listen on {listen}: {e}");
+        std::process::exit(1);
+    });
     eprintln!("nextcloud-share-proxy listening on {listen}, upstream {upstream} as {host}");
-    let server = Arc::new(server);
-    let active = Arc::new(AtomicUsize::new(0));
-    let total_workers = MAX_CONCURRENT + BUSY_WORKERS;
-    for _ in 1..total_workers {
-        let (server, app, active) = (server.clone(), app.clone(), active.clone());
-        std::thread::spawn(move || worker(&server, &app, &active));
-    }
-    worker(&server, &app, &active);
+    let handler = Arc::new(move |req: Request| handle(&app, req));
+    http::serve(
+        listener,
+        MAX_CONCURRENT,
+        BUSY_WORKERS,
+        handler,
+        busy_response,
+    );
 }
 
-fn worker(server: &Server, app: &App, active: &AtomicUsize) {
-    loop {
-        let request = match server.recv() {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("accept failed, exiting: {e}");
-                std::process::exit(1);
-            }
-        };
-        let Some(_slot) = ActiveSlot::take(active) else {
-            let _ = request.respond(plain(503, "Busy"));
-            continue;
-        };
-        handle(app, request);
-    }
-}
-
-/// A listening socket with a write timeout, since tiny_http sets none on client connections itself. Linux copies
-/// `SO_SNDTIMEO` from the listener to accepted sockets; macOS does not, and `SO_RCVTIMEO` must not be set on the
-/// listener because Linux applies it to `accept(2)` too (which would exit tiny_http's accept thread on idle).
-fn listen_with_write_timeout(addr: &str) -> Result<TcpListener, String> {
-    use socket2::{Domain, Socket, Type};
-    let addr: SocketAddr = addr.parse().map_err(|e| format!("{e}"))?;
-    let socket =
-        Socket::new(Domain::for_address(addr), Type::STREAM, None).map_err(|e| e.to_string())?;
-    socket.set_reuse_address(true).map_err(|e| e.to_string())?;
-    socket
-        .set_write_timeout(Some(CLIENT_WRITE_TIMEOUT))
-        .map_err(|e| e.to_string())?;
-    socket.bind(&addr.into()).map_err(|e| e.to_string())?;
-    socket.listen(1024).map_err(|e| e.to_string())?;
-    Ok(socket.into())
+fn busy_response() -> Response {
+    plain(503, "Busy")
 }
 
 fn header(name: &str, value: &str) -> Option<Header> {
-    if name.bytes().any(|b| b <= 0x20 || b == 0x7f)
-        || value.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-    {
-        return None;
-    }
-    Header::from_bytes(name.as_bytes(), value.as_bytes()).ok()
+    Header::new(name, value)
 }
 
 fn with_security(mut headers: Vec<Header>, csp: &str) -> Vec<Header> {
@@ -260,7 +197,7 @@ fn with_security(mut headers: Vec<Header>, csp: &str) -> Vec<Header> {
     headers
 }
 
-fn plain(status: u16, text: &str) -> Resp {
+fn plain(status: u16, text: &str) -> Response {
     let h = with_security(
         vec![
             header("Content-Type", "text/plain; charset=utf-8"),
@@ -271,23 +208,21 @@ fn plain(status: u16, text: &str) -> Resp {
         .collect(),
         CSP_PAGE,
     );
-    let body = text.as_bytes().to_vec();
-    let len = body.len();
-    Response::new(
-        StatusCode(status),
-        h,
-        Box::new(Cursor::new(body)),
-        Some(len),
-        None,
-    )
+    Response::new(status, h, Body::Bytes(text.as_bytes().to_vec()))
 }
 
-fn html(status: u16, title: &str, body: &str, extra: Vec<Header>) -> Resp {
-    let page = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{font:16px system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}}table{{width:100%;border-collapse:collapse}}td,th{{padding:.4rem .5rem;border-bottom:1px solid #8884;text-align:left}}td.n{{text-align:right;white-space:nowrap}}input,button{{font:inherit;padding:.4rem .6rem}}.err{{color:#b00020}}</style></head><body>{}</body></html>",
-        escape_html(title),
-        body
+fn html_page<F>(status: u16, title: &str, extra: Vec<Header>, write_body: F) -> Response
+where
+    F: FnOnce(&mut String),
+{
+    let mut page = String::with_capacity(512);
+    let _ = write!(
+        page,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{font:16px system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}}table{{width:100%;border-collapse:collapse}}td,th{{padding:.4rem .5rem;border-bottom:1px solid #8884;text-align:left}}td.n{{text-align:right;white-space:nowrap}}input,button{{font:inherit;padding:.4rem .6rem}}.err{{color:#b00020}}</style></head><body>",
+        escape_html(title)
     );
+    write_body(&mut page);
+    page.push_str("</body></html>");
     let mut h: Vec<Header> = vec![
         header("Content-Type", "text/html; charset=utf-8"),
         header("Cache-Control", "no-store"),
@@ -296,38 +231,26 @@ fn html(status: u16, title: &str, body: &str, extra: Vec<Header>) -> Resp {
     .flatten()
     .collect();
     h.extend(extra);
-    let bytes = page.into_bytes();
-    let len = bytes.len();
-    let reader: Box<dyn Read + Send> = Box::new(Cursor::new(bytes));
     Response::new(
-        StatusCode(status),
+        status,
         with_security(h, CSP_PAGE),
-        reader,
-        Some(len),
-        None,
+        Body::Bytes(page.into_bytes()),
     )
-    .with_chunked_threshold(usize::MAX)
 }
 
-fn not_found() -> Resp {
+fn not_found() -> Response {
     plain(404, "Not found")
 }
 
 fn client_ip(app: &App, req: &Request) -> String {
-    let peer = req.remote_addr().map(|a| canonical_ip(a.ip()));
+    let peer = req.peer.map(canonical_ip);
     if peer.is_some() && peer == app.trusted_proxy {
         // the trusted proxy appends the address it saw; everything before that is whatever the client sent
         let forwarded = req
-            .headers()
+            .headers
             .iter()
-            .rfind(|h| h.field.equiv("X-Forwarded-For"))
-            .and_then(|h| {
-                h.value
-                    .as_str()
-                    .rsplit(',')
-                    .next()
-                    .map(|s| s.trim().to_string())
-            })
+            .rfind(|h| h.is("X-Forwarded-For"))
+            .and_then(|h| h.value.rsplit(',').next().map(|s| s.trim().to_string()))
             .and_then(|s| s.parse::<IpAddr>().ok())
             .map(canonical_ip);
         if let Some(ip) = forwarded {
@@ -353,20 +276,24 @@ fn path_segments(query: &str) -> Option<Vec<String>> {
     parse_path(&raw)
 }
 
-fn handle(app: &App, mut request: Request) {
-    let url = request.url().to_string();
+fn handle(app: &Arc<App>, mut request: Request) -> Response {
+    let url = request.target.clone();
     let (path, query) = url.split_once('?').unwrap_or((&url, ""));
-    let method = request.method().clone();
+    let method = request.method;
     let ip = client_ip(app, &request);
     let key = rate_limit_key(&ip);
-    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-    let Some(_slot) = ClientSlot::take(app, &key) else {
-        let _ = request.respond(plain(503, "Busy"));
-        return;
+    let Some(slot) = ClientSlot::take(app, &key) else {
+        return plain(503, "Busy");
     };
+    let Some(rest) = path.strip_prefix('/') else {
+        return not_found().with_guard(slot);
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
     let read = matches!(method, Method::Get | Method::Head);
-    let response = match (&method, parts.as_slice()) {
-        (_, ["s", token]) if read && valid_token(token) => view(app, &request, token, query, &ip),
+    let response = match (method, parts.as_slice()) {
+        (_, ["s", token]) | (_, ["s", token, ""]) if read && valid_token(token) => {
+            view(app, &request, token, query, &ip)
+        }
         (_, ["s", token, "d"]) if read && valid_token(token) => {
             download(app, &request, token, query, &ip)
         }
@@ -375,11 +302,11 @@ fn handle(app: &App, mut request: Request) {
         }
         _ => not_found(),
     };
-    let _ = request.respond(response);
+    response.with_guard(slot)
 }
 
 /// The page for an upstream error. A 401 asks for the password.
-fn dav_error(app: &App, token: &str, e: DavError) -> Resp {
+fn dav_error(app: &App, token: &str, e: DavError) -> Response {
     match e {
         DavError::Unauthorized => {
             app.note_password_required(token);
@@ -395,29 +322,46 @@ fn dav_error(app: &App, token: &str, e: DavError) -> Resp {
 
 fn password_for(app: &App, req: &Request, token: &str) -> String {
     let cookie_name = format!("ncsp_{token}");
-    req.headers()
+    req.headers
         .iter()
-        .filter(|h| h.field.equiv("Cookie"))
-        .flat_map(|h| h.value.as_str().split(';'))
+        .filter(|h| h.is("Cookie"))
+        .flat_map(|h| h.value.split(';'))
         .filter_map(|c| c.trim().split_once('='))
         .filter(|(k, _)| *k == cookie_name)
         .find_map(|(_, v)| app.sessions.password(v, token))
         .unwrap_or_default()
 }
 
-fn unlock_form(token: &str, wrong: bool) -> Resp {
+fn unlock_form(token: &str, wrong: bool) -> Response {
     let msg = if wrong {
         "<p class=\"err\">That password is not correct.</p>"
     } else {
         ""
     };
-    let body = format!(
-        "<h1>Password required</h1>{msg}<form method=\"post\" action=\"/s/{token}/unlock\"><p><input type=\"password\" name=\"password\" autocomplete=\"current-password\" autofocus required> <button>Open</button></p></form>"
-    );
-    html(401, "Password required", &body, vec![])
+    html_page(401, "Password required", vec![], |out| {
+        let _ = write!(
+            out,
+            "<h1>Password required</h1>{msg}<form method=\"post\" action=\"/s/{token}/unlock\"><p><input type=\"password\" name=\"password\" autocomplete=\"current-password\" autofocus required> <button>Open</button></p></form>"
+        );
+    })
 }
 
-fn view(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Resp {
+fn check_hide_download(
+    app: &App,
+    token: &str,
+    password: &str,
+    segments: &[String],
+    entry_hide: bool,
+    ip: &str,
+) -> Result<bool, DavError> {
+    if entry_hide || segments.is_empty() {
+        return Ok(entry_hide);
+    }
+    let root_entries = app.up.propfind(token, password, &[], 0, ip)?;
+    Ok(root_entries.first().is_some_and(|r| r.hide_download))
+}
+
+fn view(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Response {
     let Some(segments) = path_segments(query) else {
         return not_found();
     };
@@ -427,34 +371,39 @@ fn view(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Resp {
         Err(e) => return dav_error(app, token, e),
     };
     let me = &entries[0];
+    let hide_download =
+        match check_hide_download(app, token, &password, &segments, me.hide_download, ip) {
+            Ok(h) => h,
+            Err(e) => return dav_error(app, token, e),
+        };
     let enc = encode_path(&segments);
     if !me.is_dir {
         let name = if me.name.is_empty() {
-            "download".to_string()
+            "download"
         } else {
-            me.name.clone()
+            &me.name
         };
-        let link = if me.hide_download {
-            "<p>Downloading is disabled for this share.</p>".to_string()
-        } else {
-            format!(
-                "<p><a href=\"/s/{token}/d?path={}\">Download</a></p>",
-                escape_q(&enc)
-            )
-        };
-        let body = format!(
-            "<h1>{}</h1><p>{} bytes</p>{link}",
-            escape_html(&name),
-            me.size
-        );
-        return html(200, &name, &body, vec![]);
+        return html_page(200, name, vec![], |out| {
+            let _ = write!(
+                out,
+                "<h1>{}</h1><p>{} bytes</p>",
+                escape_html(name),
+                me.size
+            );
+            if hide_download {
+                out.push_str("<p>Downloading is disabled for this share.</p>");
+            } else {
+                let _ = write!(
+                    out,
+                    "<p><a href=\"/s/{token}/d?path={}\">Download</a></p>",
+                    escape_q(&enc)
+                );
+            }
+        });
     }
-    html(
-        200,
-        "Shared folder",
-        &listing(token, &segments, &entries[1..], me.hide_download),
-        vec![],
-    )
+    html_page(200, "Shared folder", vec![], |out| {
+        write_listing(out, token, &segments, &entries[1..], hide_download);
+    })
 }
 
 fn escape_q(encoded_path: &str) -> String {
@@ -467,38 +416,52 @@ fn escape_q(encoded_path: &str) -> String {
     s
 }
 
-fn listing(token: &str, here: &[String], children: &[Entry], hide_download: bool) -> String {
-    let mut rows = String::new();
+fn write_listing(
+    out: &mut String,
+    token: &str,
+    here: &[String],
+    children: &[Entry],
+    hide_download: bool,
+) {
+    out.push_str("<h1>Shared folder</h1><table>");
     if !here.is_empty() {
         let up = encode_path(&here[..here.len() - 1]);
-        rows.push_str(&format!(
+        let _ = write!(
+            out,
             "<tr><td><a href=\"/s/{token}?path={}\">..</a></td><td></td></tr>",
             escape_q(&up)
-        ));
+        );
     }
     for c in children {
         let mut p = here.to_vec();
         p.push(c.name.clone());
         let enc = escape_q(&encode_path(&p));
         if c.is_dir {
-            rows.push_str(&format!(
+            let _ = write!(
+                out,
                 "<tr><td><a href=\"/s/{token}?path={enc}\">{}/</a></td><td class=\"n\"></td></tr>",
                 escape_html(&c.name)
-            ));
+            );
         } else if hide_download || c.hide_download {
-            rows.push_str(&format!(
+            let _ = write!(
+                out,
                 "<tr><td>{}</td><td class=\"n\">{} bytes</td></tr>",
                 escape_html(&c.name),
                 c.size
-            ));
+            );
         } else {
-            rows.push_str(&format!("<tr><td><a href=\"/s/{token}/d?path={enc}\">{}</a></td><td class=\"n\">{} bytes</td></tr>", escape_html(&c.name), c.size));
+            let _ = write!(
+                out,
+                "<tr><td><a href=\"/s/{token}/d?path={enc}\">{}</a></td><td class=\"n\">{} bytes</td></tr>",
+                escape_html(&c.name),
+                c.size
+            );
         }
     }
-    format!("<h1>Shared folder</h1><table>{rows}</table>")
+    out.push_str("</table>");
 }
 
-fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Resp {
+fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Response {
     let Some(segments) = path_segments(query) else {
         return not_found();
     };
@@ -511,14 +474,19 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
     if me.is_dir {
         return not_found();
     }
-    if me.hide_download {
+    let hide_download =
+        match check_hide_download(app, token, &password, &segments, me.hide_download, ip) {
+            Ok(h) => h,
+            Err(e) => return dav_error(app, token, e),
+        };
+    if hide_download {
         return plain(403, "Downloading is disabled for this share");
     }
     let range = req
-        .headers()
+        .headers
         .iter()
-        .find(|h| h.field.equiv("Range"))
-        .map(|h| h.value.as_str().to_string())
+        .find(|h| h.is("Range"))
+        .map(|h| h.value.clone())
         .filter(|r| valid_range(r));
     let name = if me.name.is_empty() {
         segments
@@ -528,7 +496,7 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
     } else {
         me.name
     };
-    let head = *req.method() == Method::Head;
+    let head = req.method == Method::Head;
     match app
         .up
         .get(token, &password, &segments, range.as_deref(), ip, head)
@@ -550,31 +518,23 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
             {
                 h.push(cr);
             }
-            let length = d.length.and_then(|l| usize::try_from(l).ok());
-            // tiny_http buffers unknown-length bodies in RAM when framing falls back to identity
             let te_identity = req
-                .headers()
+                .headers
                 .iter()
-                .filter(|h| h.field.equiv("TE"))
-                .any(|h| h.value.as_str().to_ascii_lowercase().contains("identity"));
-            if length.is_none() && (*req.http_version() <= (1, 0) || te_identity) {
+                .filter(|h| h.is("TE"))
+                .any(|h| h.value.to_ascii_lowercase().contains("identity"));
+            if d.length.is_none() && (req.version <= (1, 0) || te_identity) {
                 drop(d);
                 return plain(502, "The file server did not answer, try again later");
             }
-            let reader: Box<dyn Read + Send> = Box::new(d.reader);
-            let resp = Response::new(
-                StatusCode(d.status),
+            Response::new(
+                d.status,
                 with_security(h, CSP_FILE),
-                reader,
-                length,
-                None,
-            );
-            // keep Content-Length instead of switching to chunked encoding above tiny_http's 32 KiB default
-            if length.is_some() {
-                resp.with_chunked_threshold(usize::MAX)
-            } else {
-                resp
-            }
+                Body::Stream {
+                    reader: d.reader,
+                    length: d.length,
+                },
+            )
         }
         Err(DavError::RangeNotSatisfiable(cr)) => {
             let mut r = plain(416, "Range not satisfiable");
@@ -587,28 +547,22 @@ fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Res
     }
 }
 
-fn unlock(app: &App, req: &mut Request, token: &str, ip: &str, client_key: &str) -> Resp {
-    if req.headers().iter().any(|h| {
-        h.field.equiv("Sec-Fetch-Site")
-            && h.value.as_str().trim().eq_ignore_ascii_case("cross-site")
-    }) {
+fn unlock(app: &App, req: &mut Request, token: &str, ip: &str, client_key: &str) -> Response {
+    if req
+        .headers
+        .iter()
+        .any(|h| h.is("Sec-Fetch-Site") && !h.value.trim().eq_ignore_ascii_case("same-origin"))
+    {
         return plain(403, "Forbidden");
     }
     if req.body_length().is_some_and(|l| l > 4096) {
         return unlock_form(token, true);
     }
-    let mut body = String::new();
-    if req
-        .as_reader()
-        .take(4097)
-        .read_to_string(&mut body)
-        .is_err()
-    {
-        return not_found();
-    }
-    if body.len() > 4096 {
-        return unlock_form(token, true);
-    }
+    let body = match req.read_body_to_string(4096) {
+        Ok(b) => b,
+        Err(BodyError::TooLarge) => return unlock_form(token, true),
+        Err(BodyError::Io) => return not_found(),
+    };
     let Some(password) = body
         .split('&')
         .filter_map(|p| p.split_once('='))
@@ -648,7 +602,7 @@ fn unlock(app: &App, req: &mut Request, token: &str, ip: &str, client_key: &str)
 }
 
 /// 303 to the share page, optionally setting a cookie.
-fn see_other(token: &str, cookie: Option<&str>) -> Resp {
+fn see_other(token: &str, cookie: Option<&str>) -> Response {
     let mut h: Vec<Header> = vec![
         header("Location", &format!("/s/{token}")),
         cookie.and_then(|c| header("Set-Cookie", c)),
@@ -658,13 +612,7 @@ fn see_other(token: &str, cookie: Option<&str>) -> Resp {
     .flatten()
     .collect();
     h = with_security(h, CSP_PAGE);
-    Response::new(
-        StatusCode(303),
-        h,
-        Box::new(Cursor::new(Vec::new())),
-        Some(0),
-        None,
-    )
+    Response::new(303, h, Body::Empty)
 }
 
 #[cfg(test)]

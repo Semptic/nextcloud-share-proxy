@@ -4,16 +4,16 @@ A read-only front for Nextcloud public shares. The internet talks to this progra
 receives requests that this program builds itself, from a validated share token and path. It is the Nextcloud counterpart of
 [Immich Public Proxy](https://github.com/alangrainger/immich-public-proxy), and it keeps existing share links (`/s/<token>`) working.
 
-Single static binary, no runtime, four small dependencies
-(`tiny_http`, `ureq` without TLS, `quick-xml`, `socket2`).
+Single static binary, no runtime, three small dependencies
+(`ureq` without TLS, `quick-xml`, `socket2`) plus a minimal built-in HTTP/1.1 server.
 
 ## What it serves
 
 | Route | Does |
 | --- | --- |
-| `GET`/`HEAD /s/<token>[?path=/dir]` | folder listing, or the file page of a single-file share |
-| `GET`/`HEAD /s/<token>/d?path=/dir/file` | the file, streamed, `Range` supported (`416` passed through) |
-| `POST /s/<token>/unlock` | password form target; sets a host-only session cookie |
+| `GET`/`HEAD /s/<token>[/][?path=/dir]` | folder listing, or the file page of a single-file share (at most one optional trailing `/`) |
+| `GET`/`HEAD /s/<token>/d?path=/dir/file` | the file, streamed, `Range` supported (`416` passed through; exact route, no trailing `/`) |
+| `POST /s/<token>/unlock` | password form target; sets a host-only session cookie (exact route, no trailing `/`) |
 | anything else | `404` |
 
 Not served on purpose: upload and file drop, previews, zip downloads, editing, the Nextcloud UI and API.
@@ -29,21 +29,24 @@ Not served on purpose: upload and file drop, previews, zip downloads, editing, t
   one it appended; earlier entries come from the client and are ignored). `Cookie`,
   `Authorization` and all other headers are never forwarded. Redirects are not followed.
 - **Passwords** are checked against Nextcloud, then kept in server memory under a random 256-bit session id (TTL, capped
-  at 2000 total and 20 per client key, with oldest evicted on overflow). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token. `POST /s/<token>/unlock` rejects `Sec-Fetch-Site: cross-site` and bodies over 4 KiB.
+  at 2000 total and 20 per client key, with oldest evicted on overflow). Shares that open without a password never get a session. The cookie is `HttpOnly; Secure; SameSite=Strict`, host-only, `Path=/s/<token>`, and bound to that token. `POST /s/<token>/unlock` rejects any `Sec-Fetch-Site` header other than `same-origin` (missing header is still allowed for non-browser clients) and bodies over 4 KiB.
 - **Same-origin safety** (when the proxy and the full app share a hostname, e.g. through split DNS): files are always served as
   `application/octet-stream`, `Content-Disposition: attachment`, `nosniff` and `CSP: sandbox`. All HTML is generated here and
   escaped; there is no JavaScript.
-- **Hidden downloads:** before a download the proxy asks Nextcloud for `nc:hide-download` and refuses with `403` when it
-  is set; the pages then show no download links. `parse_multistatus` checks XML namespaces and `propstat` status codes before trusting parsed entries.
-- **Resources:** bodies are streamed (preserving `Content-Length`), upstream timeouts are set, PROPFIND answers over 32 MiB are refused, a fixed worker pool runs at most 64
-  requests at once and 8 per client key (`503` beyond that). For both concurrency and session limits, IPv6 addresses are grouped by `/64` (the full client IP is still forwarded in `X-Forwarded-For`). Client sockets get 30 s write timeouts on Linux; enforce client read timeouts in the front reverse proxy.
+- **Hidden downloads:** before a download or listing, the proxy checks Nextcloud's `nc:hide-download` on the requested entry and (for files and subfolders inside a folder share) on the share root; when set, downloads return `403` and pages omit download links. `parse_multistatus` checks XML namespaces and `propstat` status codes before trusting parsed entries.
+- **Resources & HTTP framing:** the built-in HTTP/1.1 server uses one request per connection (`Connection: close`, no keep-alive),
+  rejects `Transfer-Encoding` (`501`) and `Transfer-Encoding`+`Content-Length` (`400`), requires strict CRLF line endings and a single
+  `Host` on HTTP/1.1, enforces per-connection timeouts (10 s read, 30 s write), and runs a fixed pool of 1 accept thread + 64 worker
+  threads + 16 busy-reply threads (`503` beyond that; 8 concurrent requests per client key). For both concurrency and session limits,
+  IPv6 addresses are grouped by `/64` (the full client IP is still forwarded in `X-Forwarded-For`). Bodies are streamed (preserving
+  `Content-Length`), upstream timeouts are set, and `PROPFIND` responses are stream-parsed with hard caps of 4 MiB, 10,000 entries,
+  and 4 KiB per field.
 
-Put it behind a reverse proxy that rate-limits `POST /s/*/unlock` and the rest, runs an IP blocker, limits connections,
-and enforces client read timeouts (`tiny_http` starts one thread per open connection and does not expose per-client read
-timeouts). The reverse proxy must also:
+Put it behind a reverse proxy that terminates TLS, rate-limits `POST /s/*/unlock` and the rest, runs an IP blocker, limits concurrent
+connections (recommended cap well under 80 active connections so burst traffic hits the proxy's queue cleanly), and enforces client
+read timeouts as defense in depth. The reverse proxy should also:
 
-- cap request body sizes to a few KiB (e.g. `client_max_body_size 4k` in nginx / `request_body { max_size 4KB }` in Caddy),
-  because `tiny_http` allocates and drains unread `Content-Length` bodies on drop;
+- cap request body sizes to a few KiB (e.g. `client_max_body_size 4k` in nginx / `request_body { max_size 4KB }` in Caddy);
 - speak HTTP/1.1 upstream (`proxy_http_version 1.1` in nginx) and strip `TE`, so unknown-length bodies are never forced into
   HTTP/1.0 identity framing.
 
@@ -67,6 +70,16 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release --target x86_64-unknown-linux-musl   # static binary, what the release workflow publishes
 ```
+
+## Container
+
+A multi-arch (`linux/amd64`, `linux/arm64`) `FROM scratch` image is published to `ghcr.io/semptic/nextcloud-share-proxy` on pushes to `main` and published releases, or can be built locally:
+
+```bash
+docker build -t nextcloud-share-proxy .
+```
+
+The image contains only the static musl binary, runs as UID/GID `65532`, sets `NCSP_LISTEN=0.0.0.0:8081` by default, and runs cleanly with `--read-only --cap-drop=ALL --security-opt=no-new-privileges:true`.
 
 ## Verify against a real Nextcloud
 

@@ -10,6 +10,8 @@ const PTOKEN: &str = "pppppppppppppppp";
 const PTOKEN2: &str = "qqqqqqqqqqqqqqqq";
 /// a share with "hide download" set
 const HTOKEN: &str = "hhhhhhhhhhhhhhh";
+/// a folder share with "hide download" set only on the root entry (omitted on children)
+const HROOTTOKEN: &str = "hroothroothroot";
 /// an upload-only File Drop share (returns 405 on PROPFIND)
 const DTOKEN: &str = "ddddddddddddddd";
 /// a throttled share (returns 429)
@@ -77,8 +79,9 @@ fn fake_upstream(log: Log) -> u16 {
             let protected = matches_token(PTOKEN);
             let protected2 = matches_token(PTOKEN2);
             let hidden = matches_token(HTOKEN);
+            let hidden_root = matches_token(HROOTTOKEN);
             let open = matches_token(TOKEN);
-            if !protected && !protected2 && !hidden && !open {
+            if !protected && !protected2 && !hidden && !hidden_root && !open {
                 let status = if auth.is_some() { 401 } else { 404 };
                 let _ = req.respond(tiny_http::Response::empty(status));
                 continue;
@@ -97,6 +100,8 @@ fn fake_upstream(log: Log) -> u16 {
                     PTOKEN
                 } else if hidden {
                     HTOKEN
+                } else if hidden_root {
+                    HROOTTOKEN
                 } else {
                     TOKEN
                 }
@@ -107,15 +112,30 @@ fn fake_upstream(log: Log) -> u16 {
             }
             let rest = &url[base.len()..];
             if req.method().as_str() == "PROPFIND" {
-                let res = |href: &str, dir: bool, size: u64| {
-                    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{}</d:resourcetype><d:getcontentlength>{size}</d:getcontentlength><nc:hide-download>{hidden}</nc:hide-download></d:prop></d:propstat></d:response>", if dir { "<d:collection/>" } else { "" })
+                let res_hide = |href: &str, dir: bool, size: u64, h: bool| {
+                    let hide_tag = if h {
+                        "<nc:hide-download>true</nc:hide-download>"
+                    } else {
+                        ""
+                    };
+                    format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:resourcetype>{}</d:resourcetype><d:getcontentlength>{size}</d:getcontentlength>{hide_tag}</d:prop></d:propstat></d:response>", if dir { "<d:collection/>" } else { "" })
                 };
+                let res = |href: &str, dir: bool, size: u64| res_hide(href, dir, size, hidden);
                 let body = match rest {
                     "" | "/" => format!(
                         "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}{}{}</d:multistatus>",
-                        res(&format!("{base}/"), true, 0),
+                        res_hide(&format!("{base}/"), true, 0, hidden || hidden_root),
                         res(&format!("{base}/a%20%3Cb%3E.txt"), false, 5),
                         res(&format!("{base}/sub/"), true, 0)
+                    ),
+                    "/sub" | "/sub/" => format!(
+                        "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}{}</d:multistatus>",
+                        res(&format!("{base}/sub/"), true, 0),
+                        res(&format!("{base}/sub/secret.txt"), false, 6)
+                    ),
+                    "/sub/secret.txt" => format!(
+                        "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}</d:multistatus>",
+                        res(&format!("{base}/sub/secret.txt"), false, 6)
                     ),
                     "/a%20%3Cb%3E.txt" => format!(
                         "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">{}</d:multistatus>",
@@ -135,6 +155,8 @@ fn fake_upstream(log: Log) -> u16 {
                     }
                 };
                 let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(207));
+            } else if rest == "/sub/secret.txt" {
+                let _ = req.respond(tiny_http::Response::from_string("secret"));
             } else if rest == "/a%20%3Cb%3E.txt" {
                 let range = req
                     .headers()
@@ -466,6 +488,171 @@ fn hidden_downloads_are_refused() {
 }
 
 #[test]
+fn hidden_download_on_root_blocks_child_files_and_subfolders() {
+    let (_g, port, _) = start();
+    // Root listing hides download links
+    let (status, _, body) = get(port, &format!("/s/{HROOTTOKEN}"));
+    assert_eq!(status, 200);
+    assert!(!body.contains("/d?path="), "{body}");
+
+    // Subfolder listing must also check root and hide download links
+    let (status, _, body) = get(port, &format!("/s/{HROOTTOKEN}?path=%2Fsub"));
+    assert_eq!(status, 200);
+    assert!(body.contains("secret.txt"), "{body}");
+    assert!(!body.contains("/d?path="), "{body}");
+
+    // Direct file view inside subfolder must suppress the download link
+    let (status, _, body) = get(port, &format!("/s/{HROOTTOKEN}?path=%2Fsub%2Fsecret.txt"));
+    assert_eq!(status, 200);
+    assert!(body.contains("Downloading is disabled"), "{body}");
+    assert!(!body.contains("/d?path="), "{body}");
+
+    // Direct download of top-level and nested files must return 403
+    assert_eq!(
+        get(port, &format!("/s/{HROOTTOKEN}/d?path=%2Fa%20%3Cb%3E.txt")).0,
+        403
+    );
+    assert_eq!(
+        get(port, &format!("/s/{HROOTTOKEN}/d?path=%2Fsub%2Fsecret.txt")).0,
+        403
+    );
+}
+
+#[test]
+fn strict_route_matching_rejects_extra_slashes() {
+    let (_g, port, log) = start();
+    // Single optional trailing slash on GET /s/<token>/ is allowed
+    assert_eq!(get(port, &format!("/s/{TOKEN}/")).0, 200);
+    log.lock().unwrap().clear();
+
+    // Extra or leading slashes on GET routes are 404 without contacting upstream
+    for bad_get in [
+        format!("/s/{TOKEN}//"),
+        format!("//s/{TOKEN}"),
+        format!("/s//{TOKEN}"),
+        format!("/s/{TOKEN}/d/"),
+        format!("//s/{TOKEN}/d"),
+        format!("/s/{TOKEN}/d//"),
+    ] {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let raw = format!("GET {bad_get} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "expected 404 for GET {bad_get}, got: {resp}"
+        );
+    }
+
+    // Trailing or leading slashes on POST /s/<token>/unlock are 404 without contacting upstream
+    for bad_post in [
+        format!("/s/{PTOKEN}/unlock/"),
+        format!("/s/{PTOKEN}/unlock///"),
+        format!("//s/{PTOKEN}/unlock"),
+        format!("/s//{PTOKEN}/unlock"),
+    ] {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let body = "password=secret";
+        let raw = format!(
+            "POST {bad_post} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "expected 404 for POST {bad_post}, got: {resp}"
+        );
+    }
+
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "upstream was contacted: {:?}",
+        log.lock().unwrap()
+    );
+}
+
+#[test]
+fn rejects_transfer_encoding_and_smuggling_attempts() {
+    let (_g, port, log) = start();
+    let send_raw = |raw: &[u8]| -> String {
+        let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(raw).unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        resp
+    };
+
+    // 1. Chunked GET with a smuggled second request in the body
+    let smuggled = format!(
+        "GET /s/{TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /s/{TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Forwarded-For: 9.9.9.9\r\n\r\n"
+    );
+    let r = send_raw(smuggled.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 501"), "expected 501, got: {r}");
+    assert!(r.contains("Connection: close\r\n"), "{r}");
+    assert_eq!(r.matches("HTTP/1.1 ").count(), 1, "multiple responses: {r}");
+
+    // 2. Oversized (>4 KiB) chunked POST /unlock with smuggled request
+    let big_chunk = "a".repeat(5000);
+    let chunked_post = format!(
+        "POST /s/{PTOKEN}/unlock HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{big_chunk}\r\n0\r\n\r\nGET /s/{TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+        big_chunk.len()
+    );
+    let r = send_raw(chunked_post.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 501"), "expected 501, got: {r}");
+    assert!(r.contains("Connection: close\r\n"), "{r}");
+    assert_eq!(r.matches("HTTP/1.1 ").count(), 1, "multiple responses: {r}");
+
+    // 3. Ambiguous Transfer-Encoding + Content-Length
+    let te_cl = format!(
+        "POST /s/{PTOKEN}/unlock HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nTransfer-Encoding: chunked\r\nContent-Length: 15\r\n\r\npassword=secret"
+    );
+    let r = send_raw(te_cl.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 400"), "expected 400, got: {r}");
+    assert!(r.contains("Connection: close\r\n"), "{r}");
+
+    // 4. Conflicting duplicate Content-Length headers
+    let dup_cl = format!(
+        "POST /s/{PTOKEN}/unlock HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 5\r\nContent-Length: 15\r\n\r\npassword=secret"
+    );
+    let r = send_raw(dup_cl.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 400"), "expected 400, got: {r}");
+
+    // 5. Duplicate Host header
+    let dup_host =
+        format!("GET /s/{TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\n\r\n");
+    let r = send_raw(dup_host.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 400"), "expected 400, got: {r}");
+
+    // 6. Bare LF line ending
+    let bare_lf = format!("GET /s/{TOKEN} HTTP/1.1\nHost: 127.0.0.1:{port}\n\n");
+    let r = send_raw(bare_lf.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 400"), "expected 400, got: {r}");
+
+    // None of the rejected requests may have reached upstream
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "upstream was contacted: {:?}",
+        log.lock().unwrap()
+    );
+
+    // 7. Pipelined second request on Connection: keep-alive is never processed
+    let pipelined = format!(
+        "GET /s/{TOKEN} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\nGET /s/{TOKEN}?path=%2Fsub HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+    );
+    let r = send_raw(pipelined.as_bytes());
+    assert!(r.starts_with("HTTP/1.1 200"), "expected 200, got: {r}");
+    assert!(r.contains("Connection: close\r\n"), "{r}");
+    assert_eq!(r.matches("HTTP/1.1 ").count(), 1, "multiple responses: {r}");
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[test]
 fn unlocking_a_share_without_password_creates_no_session() {
     let (_g, port, _) = start();
     let r = agent()
@@ -507,11 +694,16 @@ fn invalid_trusted_proxy_stops_startup() {
 #[test]
 fn unlock_rejects_cross_site_fetch_metadata() {
     let (_g, port, log) = start();
-    let cross = agent()
-        .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-        .set("Sec-Fetch-Site", "cross-site")
-        .send_string("password=secret");
-    assert!(matches!(cross, Err(ureq::Error::Status(403, _))));
+    for bad in ["cross-site", "same-site", "none", ""] {
+        let resp = agent()
+            .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
+            .set("Sec-Fetch-Site", bad)
+            .send_string("password=secret");
+        assert!(
+            matches!(resp, Err(ureq::Error::Status(403, _))),
+            "expected 403 for Sec-Fetch-Site: {bad:?}, got {resp:?}"
+        );
+    }
     assert!(
         log.lock().unwrap().is_empty(),
         "upstream was contacted: {:?}",
@@ -525,6 +717,23 @@ fn unlock_rejects_cross_site_fetch_metadata() {
         .unwrap();
     assert_eq!(same.status(), 303);
     assert!(same.header("Set-Cookie").is_some());
+
+    // Case-insensitive and trimmed same-origin is accepted
+    let same_upper = agent()
+        .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
+        .set("Sec-Fetch-Site", " SAME-ORIGIN ")
+        .send_string("password=secret")
+        .unwrap();
+    assert_eq!(same_upper.status(), 303);
+    assert!(same_upper.header("Set-Cookie").is_some());
+
+    // Missing Sec-Fetch-Site (non-browser clients) is still accepted
+    let omitted = agent()
+        .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
+        .send_string("password=secret")
+        .unwrap();
+    assert_eq!(omitted.status(), 303);
+    assert!(omitted.header("Set-Cookie").is_some());
 }
 
 #[test]
@@ -595,4 +804,158 @@ fn unknown_length_download_refuses_identity_buffering() {
         raw_resp.starts_with("HTTP/1.0 502"),
         "expected HTTP/1.0 502, got: {raw_resp}"
     );
+}
+
+fn read_http_head(stream: &mut std::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut b = [0u8; 1];
+    while !buf.ends_with(b"\r\n\r\n") {
+        let n = stream.read(&mut b).unwrap();
+        assert!(n > 0, "unexpected EOF while reading headers");
+        buf.push(b[0]);
+    }
+    String::from_utf8(buf).unwrap()
+}
+
+#[test]
+fn per_client_limit_holds_slots_until_streaming_finishes() {
+    use std::sync::mpsc;
+
+    const MAX_PER_CLIENT: usize = 8;
+    let (opened_tx, opened_rx) = mpsc::channel::<mpsc::Sender<()>>();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let up_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_accept = Arc::clone(&stop);
+
+    std::thread::spawn(move || {
+        let _ = listener.set_nonblocking(true);
+        while !stop_accept.load(std::sync::atomic::Ordering::Relaxed) {
+            let (mut conn, _) = match listener.accept() {
+                Ok(c) => c,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = conn.set_nonblocking(false);
+            let _ = conn.set_nodelay(true);
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let opened_tx = opened_tx.clone();
+            std::thread::spawn(move || {
+                let head = read_http_head(&mut conn);
+                let mut lines = head.split("\r\n");
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let url = parts.next().unwrap_or("");
+                let cl: usize = lines
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if cl > 0 {
+                    let mut body = vec![0u8; cl];
+                    let _ = conn.read_exact(&mut body);
+                }
+
+                let base = format!("/public.php/dav/files/{TOKEN}");
+                if method == "PROPFIND" {
+                    let body = if url == base || url == format!("{base}/") {
+                        format!(
+                            "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\"><d:response><d:href>{base}/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>"
+                        )
+                    } else if url == format!("{base}/slow.bin") {
+                        format!(
+                            "<d:multistatus xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\"><d:response><d:href>{base}/slow.bin</d:href><d:propstat><d:prop><d:resourcetype/><d:getcontentlength>100</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>"
+                        )
+                    } else {
+                        let _ = conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                        return;
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = conn.write_all(resp.as_bytes());
+                } else if method == "GET" && url == format!("{base}/slow.bin") {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nhello",
+                    );
+                    let _ = conn.flush();
+                    let (rel_tx, rel_rx) = mpsc::channel();
+                    let _ = opened_tx.send(rel_tx);
+                    let _ = rel_rx.recv_timeout(Duration::from_secs(10));
+                    let _ = conn.write_all(&[b'x'; 95]);
+                } else {
+                    let _ = conn.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            });
+        }
+    });
+
+    let port = free_port();
+    let _g = Guard(
+        Command::new(env!("CARGO_BIN_EXE_nextcloud-share-proxy"))
+            .env("NCSP_LISTEN", format!("127.0.0.1:{port}"))
+            .env("NCSP_UPSTREAM", format!("http://127.0.0.1:{up_port}"))
+            .env("NCSP_UPSTREAM_HOST", "my.example")
+            .env("NCSP_TRUSTED_PROXY", "127.0.0.1")
+            .spawn()
+            .unwrap(),
+    );
+    for _ in 0..50 {
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut clients = Vec::with_capacity(MAX_PER_CLIENT);
+    let mut releases = Vec::with_capacity(MAX_PER_CLIENT);
+    for _ in 0..MAX_PER_CLIENT {
+        let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let req =
+            format!("GET /s/{TOKEN}/d?path=%2Fslow.bin HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        s.write_all(req.as_bytes()).unwrap();
+        let head = read_http_head(&mut s);
+        assert!(head.starts_with("HTTP/1.1 200"), "unexpected head: {head}");
+        releases.push(opened_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        clients.push(s);
+    }
+
+    // 9th concurrent request from the same client IP must be rejected with 503 Busy.
+    let (status, _, body) = get(port, &format!("/s/{TOKEN}"));
+    assert_eq!(status, 503, "expected 503 Busy, got {status}: {body}");
+    assert_eq!(body, "Busy");
+
+    // Closing one streaming download frees a slot so a subsequent request succeeds.
+    drop(clients.remove(0));
+    let _ = releases.remove(0).send(());
+
+    let mut recovered = false;
+    for _ in 0..100 {
+        if get(port, &format!("/s/{TOKEN}")).0 == 200 {
+            recovered = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        recovered,
+        "request did not succeed after closing one streaming download"
+    );
+
+    drop(clients);
+    for tx in releases {
+        let _ = tx.send(());
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
 }
