@@ -2,20 +2,18 @@
 //! Nextcloud only ever receives requests this program builds itself (see dav.rs). Read-only: no upload, no editing.
 
 mod http;
+mod ui;
 
 use http::{Body, BodyError, Header, Method, Request, Response};
 use nextcloud_share_proxy::{dav, session, validate};
 
-use dav::{DavError, Entry, Upstream};
+use dav::{DavError, Upstream};
 use session::Sessions;
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use validate::{
-    disposition, encode_path, escape_html, parse_path, percent_decode, valid_range, valid_token,
-};
+use validate::{disposition, parse_path, percent_decode, valid_range, valid_token};
 
 const MAX_CONCURRENT: usize = 64;
 /// Extra worker threads dedicated to replying `503 Busy` when all `MAX_CONCURRENT` slots are taken,
@@ -214,18 +212,7 @@ fn plain(status: u16, text: &str) -> Response {
     Response::new(status, h, Body::Bytes(text.as_bytes().to_vec()))
 }
 
-fn html_page<F>(status: u16, title: &str, extra: Vec<Header>, write_body: F) -> Response
-where
-    F: FnOnce(&mut String),
-{
-    let mut page = String::with_capacity(512);
-    let _ = write!(
-        page,
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{font:16px system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 1rem}}table{{width:100%;border-collapse:collapse}}td,th{{padding:.4rem .5rem;border-bottom:1px solid #8884;text-align:left}}td.n{{text-align:right;white-space:nowrap}}input,button{{font:inherit;padding:.4rem .6rem}}.err{{color:#b00020}}</style></head><body>",
-        escape_html(title)
-    );
-    write_body(&mut page);
-    page.push_str("</body></html>");
+fn html_response(status: u16, page: String, extra: Vec<Header>) -> Response {
     let mut h: Vec<Header> = vec![
         header("Content-Type", "text/html; charset=utf-8"),
         header("Cache-Control", "no-store"),
@@ -308,7 +295,7 @@ fn handle(app: &Arc<App>, mut request: Request) -> Response {
     response.with_guard(slot)
 }
 
-/// The page for an upstream error. A 401 asks for the password.
+/// The page for an upstream error on non-view endpoints. A 401 asks for the password.
 fn dav_error(app: &App, token: &str, e: DavError) -> Response {
     match e {
         DavError::Unauthorized => {
@@ -320,6 +307,50 @@ fn dav_error(app: &App, token: &str, e: DavError) -> Response {
         DavError::TooLarge => plain(502, "This folder is too large to list"),
         DavError::NotFound | DavError::RangeNotSatisfiable(_) => not_found(),
         DavError::Other => plain(502, "The file server did not answer, try again later"),
+    }
+}
+
+/// Styled HTML error page for browser share views. A 401 asks for the password.
+fn dav_error_page(app: &App, token: &str, e: DavError) -> Response {
+    match e {
+        DavError::Unauthorized => {
+            app.note_password_required(token);
+            unlock_form(token, false)
+        }
+        DavError::Forbidden => html_response(
+            403,
+            ui::error_page("Access denied", "This share cannot be viewed here."),
+            vec![],
+        ),
+        DavError::TooManyRequests => html_response(
+            429,
+            ui::error_page("Too many attempts", "Please wait a moment and try again."),
+            vec![],
+        ),
+        DavError::TooLarge => html_response(
+            502,
+            ui::error_page(
+                "Folder too large",
+                "This folder has too many items to list.",
+            ),
+            vec![],
+        ),
+        DavError::NotFound | DavError::RangeNotSatisfiable(_) => html_response(
+            404,
+            ui::error_page(
+                "Share not found",
+                "This link may have expired or been removed.",
+            ),
+            vec![],
+        ),
+        DavError::Other => html_response(
+            502,
+            ui::error_page(
+                "Server unavailable",
+                "The file server did not answer. Please try again later.",
+            ),
+            vec![],
+        ),
     }
 }
 
@@ -336,17 +367,7 @@ fn password_for(app: &App, req: &Request, token: &str) -> String {
 }
 
 fn unlock_form(token: &str, wrong: bool) -> Response {
-    let msg = if wrong {
-        "<p class=\"err\">That password is not correct.</p>"
-    } else {
-        ""
-    };
-    html_page(401, "Password required", vec![], |out| {
-        let _ = write!(
-            out,
-            "<h1>Password required</h1>{msg}<form method=\"post\" action=\"/s/{token}/unlock\"><p><input type=\"password\" name=\"password\" autocomplete=\"current-password\" autofocus required> <button>Open</button></p></form>"
-        );
-    })
+    html_response(401, ui::unlock_page(token, wrong), vec![])
 }
 
 fn check_hide_download(
@@ -371,97 +392,36 @@ fn view(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Respons
     let password = password_for(app, req, token);
     let entries = match app.up.propfind(token, &password, &segments, 1, ip) {
         Ok(e) => e,
-        Err(e) => return dav_error(app, token, e),
+        Err(e) => return dav_error_page(app, token, e),
     };
     let me = &entries[0];
     let hide_download =
         match check_hide_download(app, token, &password, &segments, me.hide_download, ip) {
             Ok(h) => h,
-            Err(e) => return dav_error(app, token, e),
+            Err(e) => return dav_error_page(app, token, e),
         };
-    let enc = encode_path(&segments);
     if !me.is_dir {
-        let name = if me.name.is_empty() {
-            "download"
+        let name = if !me.name.is_empty() {
+            me.name.as_str()
         } else {
-            &me.name
+            segments.last().map_or("download", String::as_str)
         };
-        return html_page(200, name, vec![], |out| {
-            let _ = write!(
-                out,
-                "<h1>{}</h1><p>{} bytes</p>",
-                escape_html(name),
-                me.size
-            );
-            if hide_download {
-                out.push_str("<p>Downloading is disabled for this share.</p>");
-            } else {
-                let _ = write!(
-                    out,
-                    "<p><a href=\"/s/{token}/d?path={}\">Download</a></p>",
-                    escape_q(&enc)
-                );
-            }
-        });
-    }
-    html_page(200, "Shared folder", vec![], |out| {
-        write_listing(out, token, &segments, &entries[1..], hide_download);
-    })
-}
-
-fn escape_q(encoded_path: &str) -> String {
-    // the path is already percent-encoded per segment; it goes into the query as one value
-    let mut s = String::from("%2F");
-    s.push_str(&encoded_path.replace('/', "%2F"));
-    if encoded_path.is_empty() {
-        s.clear();
-    }
-    s
-}
-
-fn write_listing(
-    out: &mut String,
-    token: &str,
-    here: &[String],
-    children: &[Entry],
-    hide_download: bool,
-) {
-    out.push_str("<h1>Shared folder</h1><table>");
-    if !here.is_empty() {
-        let up = encode_path(&here[..here.len() - 1]);
-        let _ = write!(
-            out,
-            "<tr><td><a href=\"/s/{token}?path={}\">..</a></td><td></td></tr>",
-            escape_q(&up)
+        return html_response(
+            200,
+            ui::file_page(token, &segments, name, me.size, hide_download),
+            vec![],
         );
     }
-    for c in children {
-        let mut p = here.to_vec();
-        p.push(c.name.clone());
-        let enc = escape_q(&encode_path(&p));
-        if c.is_dir {
-            let _ = write!(
-                out,
-                "<tr><td><a href=\"/s/{token}?path={enc}\">{}/</a></td><td class=\"n\"></td></tr>",
-                escape_html(&c.name)
-            );
-        } else if hide_download || c.hide_download {
-            let _ = write!(
-                out,
-                "<tr><td>{}</td><td class=\"n\">{} bytes</td></tr>",
-                escape_html(&c.name),
-                c.size
-            );
-        } else {
-            let _ = write!(
-                out,
-                "<tr><td><a href=\"/s/{token}/d?path={enc}\">{}</a></td><td class=\"n\">{} bytes</td></tr>",
-                escape_html(&c.name),
-                c.size
-            );
-        }
-    }
-    out.push_str("</table>");
+    let root_name = if segments.is_empty() && !me.name.is_empty() {
+        me.name.as_str()
+    } else {
+        "Shared folder"
+    };
+    html_response(
+        200,
+        ui::folder_page(token, root_name, &segments, &entries[1..], hide_download),
+        vec![],
+    )
 }
 
 fn download(app: &App, req: &Request, token: &str, query: &str, ip: &str) -> Response {
