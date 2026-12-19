@@ -33,7 +33,6 @@ jobs:
         with:
           tool: cargo-audit,cargo-deny
       - run: cargo audit
-      - run: cargo audit --file fuzz/Cargo.lock
       - run: cargo deny check
 
   fuzz-check:
@@ -44,7 +43,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
           toolchain: nightly
-      - run: cargo check --manifest-path fuzz/Cargo.toml --bins
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
 
   container:
     if: github.event_name != 'schedule'

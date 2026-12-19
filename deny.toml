@@ -24,6 +24,10 @@ allow = [
     "MPL-2.0",
 ]
 
+[[licenses.exceptions]]
+allow = ["NCSA"]
+crate = "libfuzzer-sys"
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"

@@ -12,7 +12,7 @@ Run the proxy behind a reverse proxy that terminates TLS, rate-limits `POST /s/*
 
 ## Security verification
 
-Dependabot checks Cargo dependencies (including `fuzz/`), the container builder image, and SHA-pinned GitHub Actions weekly and opens security updates immediately. CI runs `cargo audit` (against both `Cargo.lock` and `fuzz/Cargo.lock`) and `cargo deny check` daily on a schedule, and before publishing releases or container images.
+Dependabot checks Cargo dependencies (including `fuzz/`), the container builder image, and SHA-pinned GitHub Actions weekly and opens security updates immediately. CI runs `cargo audit` (against the unified workspace `Cargo.lock`, including `fuzz/`) and `cargo deny check` daily on a schedule, and before publishing releases or container images.
 
 Run these checks locally or in CI against locked dependencies:
 
@@ -27,8 +27,8 @@ cargo geiger --locked
 Fuzzing (nightly, `cargo-fuzz`):
 
 ```bash
-cargo +nightly fuzz run parse_multistatus
-cargo +nightly fuzz run validate
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=false cargo +nightly fuzz run parse_multistatus
+CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_STRIP=false cargo +nightly fuzz run validate
 ```
 
 AddressSanitizer check (nightly, Linux):

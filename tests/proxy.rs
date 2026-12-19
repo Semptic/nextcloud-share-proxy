@@ -224,27 +224,34 @@ fn start() -> (Guard, u16, Log) {
 }
 
 fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new().redirects(0).build()
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .allow_non_standard_methods(true)
+        .build()
+        .into()
+}
+
+fn collect_headers(r: &ureq::http::Response<ureq::Body>) -> Vec<(String, String)> {
+    r.headers()
+        .iter()
+        .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.to_string(), s.to_string())))
+        .collect()
 }
 
 fn get(port: u16, path: &str) -> (u16, Vec<(String, String)>, String) {
-    let r = match agent()
+    let r = agent()
         .get(&format!("http://127.0.0.1:{port}{path}"))
-        .set("Cookie", "nc_session=SECRETSESSION")
+        .header("Cookie", "nc_session=SECRETSESSION")
         .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
-        Err(e) => panic!("{e}"),
-    };
-    let status = r.status();
-    let headers = r
-        .headers_names()
-        .iter()
-        .map(|n| (n.clone(), r.header(n).unwrap().to_string()))
-        .collect();
+        .unwrap();
+    let status = r.status().as_u16();
+    let headers = collect_headers(&r);
     let mut body = String::new();
-    r.into_reader().read_to_string(&mut body).unwrap();
+    r.into_body()
+        .into_reader()
+        .read_to_string(&mut body)
+        .unwrap();
     (status, headers, body)
 }
 
@@ -377,18 +384,25 @@ fn password_flow() {
     // wrong password hits upstream only once (no extra empty-password probe)
     let wrong = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-        .send_string("password=nope");
-    assert!(matches!(wrong, Err(ureq::Error::Status(401, _))));
+        .send("password=nope")
+        .unwrap();
+    assert_eq!(wrong.status().as_u16(), 401);
     assert_eq!(log.lock().unwrap().len(), 1);
     log.lock().unwrap().clear();
     // right password sets a host-only session cookie, never the password, and skips redundant probe
     let ok = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-        .send_string("password=secret")
+        .send("password=secret")
         .unwrap();
-    assert_eq!(ok.status(), 303);
+    assert_eq!(ok.status().as_u16(), 303);
     assert_eq!(log.lock().unwrap().len(), 1);
-    let cookie = ok.header("Set-Cookie").unwrap().to_string();
+    let cookie = ok
+        .headers()
+        .get("Set-Cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
     assert!(
         cookie.contains("HttpOnly")
             && cookie.contains("Secure")
@@ -398,16 +412,17 @@ fn password_flow() {
     let pair = cookie.split(';').next().unwrap().to_string();
     let opened = agent()
         .get(&format!("http://127.0.0.1:{port}/s/{PTOKEN}"))
-        .set("Cookie", &pair)
+        .header("Cookie", &pair)
         .call()
         .unwrap();
-    assert_eq!(opened.status(), 200);
+    assert_eq!(opened.status().as_u16(), 200);
     // the same cookie does not unlock another password-protected share
     let other = agent()
         .get(&format!("http://127.0.0.1:{port}/s/{PTOKEN2}"))
-        .set("Cookie", &pair)
-        .call();
-    assert!(matches!(other, Err(ureq::Error::Status(401, _))));
+        .header("Cookie", &pair)
+        .call()
+        .unwrap();
+    assert_eq!(other.status().as_u16(), 401);
     // also works when the session cookie arrives in a second Cookie header (e.g. HTTP/2 proxy)
     let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     let raw_req = format!(
@@ -428,21 +443,14 @@ fn request(
     path: &str,
     headers: &[(&str, &str)],
 ) -> (u16, Vec<(String, String)>) {
-    let mut req = agent().request(method, &format!("http://127.0.0.1:{port}{path}"));
+    let mut req = ureq::http::Request::builder()
+        .method(method)
+        .uri(format!("http://127.0.0.1:{port}{path}"));
     for (k, v) in headers {
-        req = req.set(k, v);
+        req = req.header(*k, *v);
     }
-    let r = match req.call() {
-        Ok(r) => r,
-        Err(ureq::Error::Status(_, r)) => r,
-        Err(e) => panic!("{e}"),
-    };
-    let headers = r
-        .headers_names()
-        .iter()
-        .map(|n| (n.clone(), r.header(n).unwrap().to_string()))
-        .collect();
-    (r.status(), headers)
+    let r = agent().run(req.body(()).unwrap()).unwrap();
+    (r.status().as_u16(), collect_headers(&r))
 }
 
 #[test]
@@ -664,10 +672,10 @@ fn unlocking_a_share_without_password_creates_no_session() {
     let (_g, port, _) = start();
     let r = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{TOKEN}/unlock"))
-        .send_string("password=anything")
+        .send("password=anything")
         .unwrap();
-    assert_eq!(r.status(), 303);
-    assert!(r.header("Set-Cookie").is_none());
+    assert_eq!(r.status().as_u16(), 303);
+    assert!(r.headers().get("Set-Cookie").is_none());
 }
 
 #[test]
@@ -703,11 +711,14 @@ fn unlock_rejects_cross_site_fetch_metadata() {
     for bad in ["cross-site", "same-site", "none", ""] {
         let resp = agent()
             .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-            .set("Sec-Fetch-Site", bad)
-            .send_string("password=secret");
-        assert!(
-            matches!(resp, Err(ureq::Error::Status(403, _))),
-            "expected 403 for Sec-Fetch-Site: {bad:?}, got {resp:?}"
+            .header("Sec-Fetch-Site", bad)
+            .send("password=secret")
+            .unwrap();
+        assert_eq!(
+            resp.status().as_u16(),
+            403,
+            "expected 403 for Sec-Fetch-Site: {bad:?}, got {}",
+            resp.status()
         );
     }
     assert!(
@@ -718,28 +729,28 @@ fn unlock_rejects_cross_site_fetch_metadata() {
 
     let same = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-        .set("Sec-Fetch-Site", "same-origin")
-        .send_string("password=secret")
+        .header("Sec-Fetch-Site", "same-origin")
+        .send("password=secret")
         .unwrap();
-    assert_eq!(same.status(), 303);
-    assert!(same.header("Set-Cookie").is_some());
+    assert_eq!(same.status().as_u16(), 303);
+    assert!(same.headers().get("Set-Cookie").is_some());
 
     // Case-insensitive and trimmed same-origin is accepted
     let same_upper = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-        .set("Sec-Fetch-Site", " SAME-ORIGIN ")
-        .send_string("password=secret")
+        .header("Sec-Fetch-Site", " SAME-ORIGIN ")
+        .send("password=secret")
         .unwrap();
-    assert_eq!(same_upper.status(), 303);
-    assert!(same_upper.header("Set-Cookie").is_some());
+    assert_eq!(same_upper.status().as_u16(), 303);
+    assert!(same_upper.headers().get("Set-Cookie").is_some());
 
     // Missing Sec-Fetch-Site (non-browser clients) is still accepted
     let omitted = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-        .send_string("password=secret")
+        .send("password=secret")
         .unwrap();
-    assert_eq!(omitted.status(), 303);
-    assert!(omitted.header("Set-Cookie").is_some());
+    assert_eq!(omitted.status().as_u16(), 303);
+    assert!(omitted.headers().get("Set-Cookie").is_some());
 }
 
 #[test]
@@ -749,8 +760,9 @@ fn oversized_unlock_body_does_not_contact_upstream() {
     assert!(payload.len() > 4096);
     let resp = agent()
         .post(&format!("http://127.0.0.1:{port}/s/{PTOKEN}/unlock"))
-        .send_string(&payload);
-    assert!(matches!(resp, Err(ureq::Error::Status(401, _))));
+        .send(payload.as_str())
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 401);
     assert!(
         log.lock().unwrap().is_empty(),
         "upstream was contacted: {:?}",

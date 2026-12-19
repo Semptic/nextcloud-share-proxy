@@ -3,6 +3,8 @@ FROM rust:1.100.1-slim@sha256:b8045c47a5ba54672e6385f68219693b246593369c73d6c773
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+COPY fuzz/Cargo.toml ./fuzz/Cargo.toml
+COPY fuzz/fuzz_targets ./fuzz/fuzz_targets
 
 RUN set -eu; \
     case "$(uname -m)" in \

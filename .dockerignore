@@ -3,3 +3,8 @@
 !Cargo.lock
 !src
 !src/**
+!fuzz
+fuzz/*
+!fuzz/Cargo.toml
+!fuzz/fuzz_targets
+!fuzz/fuzz_targets/**

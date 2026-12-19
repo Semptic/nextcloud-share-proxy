@@ -1,0 +1,35 @@
+name: dependabot-auto-merge
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  auto-merge:
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Enable auto-merge once all required checks pass
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          state=$(gh pr view "$PR_URL" --json mergeStateStatus,autoMergeRequest --jq '[.mergeStateStatus, (.autoMergeRequest != null)] | @tsv')
+          merge_state=$(printf '%s' "$state" | cut -f1)
+          has_auto=$(printf '%s' "$state" | cut -f2)
+          if [ "$has_auto" = "true" ]; then
+            echo "Auto-merge already enabled"
+          elif [ "$merge_state" = "CLEAN" ]; then
+            gh pr merge --squash "$PR_URL"
+          else
+            gh pr merge --auto --squash "$PR_URL"
+          fi

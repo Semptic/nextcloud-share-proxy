@@ -3,6 +3,7 @@ name = "nextcloud-share-proxy-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
+license = "AGPL-3.0-or-later"
 
 [package.metadata]
 cargo-fuzz = true
@@ -24,5 +25,3 @@ path = "fuzz_targets/validate.rs"
 test = false
 doc = false
 bench = false
-
-[workspace]

@@ -139,12 +139,19 @@ impl Upstream {
                 "NCSP_UPSTREAM_HOST must be non-empty and must not contain '/', whitespace, or control characters, got {host:?}"
             ));
         }
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .timeout_connect(Duration::from_secs(5))
-            .timeout_read(Duration::from_secs(30))
-            .timeout_write(Duration::from_secs(30))
-            .build();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .allow_non_standard_methods(true)
+            .timeout_resolve(Some(Duration::from_secs(5)))
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_send_request(Some(Duration::from_secs(30)))
+            .timeout_send_body(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(30)))
+            .timeout_per_read(Some(Duration::from_secs(30)))
+            .timeout_per_write(Some(Duration::from_secs(30)))
+            .build()
+            .into();
         Ok(Upstream {
             agent,
             base: base_trimmed.to_string(),
@@ -171,15 +178,18 @@ impl Upstream {
         format!("Basic {}", base64(format!("{token}:{password}").as_bytes()))
     }
 
-    fn map_err(e: ureq::Error) -> DavError {
-        match e {
-            ureq::Error::Status(401, _) => DavError::Unauthorized,
-            ureq::Error::Status(403 | 405, _) => DavError::Forbidden,
-            ureq::Error::Status(404, _) => DavError::NotFound,
-            ureq::Error::Status(416, r) => {
-                DavError::RangeNotSatisfiable(r.header("Content-Range").map(str::to_string))
-            }
-            ureq::Error::Status(429, _) => DavError::TooManyRequests,
+    fn map_status(resp: &ureq::http::Response<ureq::Body>) -> DavError {
+        match resp.status().as_u16() {
+            401 => DavError::Unauthorized,
+            403 | 405 => DavError::Forbidden,
+            404 => DavError::NotFound,
+            416 => DavError::RangeNotSatisfiable(
+                resp.headers()
+                    .get("Content-Range")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string),
+            ),
+            429 => DavError::TooManyRequests,
             _ => DavError::Other,
         }
     }
@@ -194,22 +204,23 @@ impl Upstream {
         client_ip: &str,
     ) -> Result<Vec<Entry>, DavError> {
         let body = r#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns"><d:prop><d:resourcetype/><d:getcontentlength/><d:displayname/><nc:hide-download/></d:prop></d:propfind>"#;
-        let mut req = self
-            .agent
-            .request("PROPFIND", &self.url(token, segments))
-            .set("Host", &self.host)
-            .set("X-Requested-With", "XMLHttpRequest")
-            .set("Depth", if depth == 0 { "0" } else { "1" })
-            .set("Content-Type", "application/xml")
-            .set("X-Forwarded-For", client_ip);
+        let mut req = ureq::http::Request::builder()
+            .method("PROPFIND")
+            .uri(self.url(token, segments))
+            .header("Host", &self.host)
+            .header("X-Requested-With", "XMLHttpRequest")
+            .header("Depth", if depth == 0 { "0" } else { "1" })
+            .header("Content-Type", "application/xml")
+            .header("X-Forwarded-For", client_ip);
         if !password.is_empty() {
-            req = req.set("Authorization", &Self::auth(token, password));
+            req = req.header("Authorization", Self::auth(token, password));
         }
-        let resp = req.send_string(body).map_err(Self::map_err)?;
-        if resp.status() != 207 {
-            return Err(DavError::Other);
+        let req = req.body(body).map_err(|_| DavError::Other)?;
+        let resp = self.agent.run(req).map_err(|_| DavError::Other)?;
+        if resp.status().as_u16() != 207 {
+            return Err(Self::map_status(&resp));
         }
-        let limited = LimitedReader::new(resp.into_reader(), MAX_PROPFIND_BYTES);
+        let limited = LimitedReader::new(resp.into_body().into_reader(), MAX_PROPFIND_BYTES);
         let reader = BufReader::with_capacity(8192, limited);
         parse_multistatus_reader(reader, &self.marker(token))
     }
@@ -230,27 +241,35 @@ impl Upstream {
         } else {
             self.agent.get(&url)
         }
-        .set("Host", &self.host)
-        .set("X-Requested-With", "XMLHttpRequest")
-        .set("X-Forwarded-For", client_ip);
+        .header("Host", &self.host)
+        .header("X-Requested-With", "XMLHttpRequest")
+        .header("X-Forwarded-For", client_ip);
         if !password.is_empty() {
-            req = req.set("Authorization", &Self::auth(token, password));
+            req = req.header("Authorization", &Self::auth(token, password));
         }
         if let Some(r) = range {
-            req = req.set("Range", r);
+            req = req.header("Range", r);
         }
-        let resp = req.call().map_err(Self::map_err)?;
-        let status = resp.status();
+        let resp = req.call().map_err(|_| DavError::Other)?;
+        let status = resp.status().as_u16();
         if status != 200 && status != 206 {
-            return Err(DavError::Other);
+            return Err(Self::map_status(&resp));
         }
-        let length = resp.header("Content-Length").and_then(|v| v.parse().ok());
-        let content_range = resp.header("Content-Range").map(str::to_string);
+        let length = resp
+            .headers()
+            .get("Content-Length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse().ok());
+        let content_range = resp
+            .headers()
+            .get("Content-Range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         Ok(Download {
             status,
             length,
             content_range,
-            reader: Box::new(resp.into_reader()),
+            reader: Box::new(resp.into_body().into_reader()),
         })
     }
 }
