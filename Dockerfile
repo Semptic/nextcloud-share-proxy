@@ -1,4 +1,4 @@
-FROM rust:1.100.1-slim@sha256:b8045c47a5ba54672e6385f68219693b246593369c73d6c77396e464aae9c128 AS builder
+FROM rust:1.100.1-slim@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
